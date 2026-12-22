@@ -467,8 +467,8 @@ flowchart TB
 
 | 层次 | 技术 |
 |------|------|
-| 桌面壳 | Tauri 2 |
-| UI | React 19 + TypeScript + Vite |
+| 桌面壳 | Tauri 2.11.6（Cargo.lock） |
+| UI | React 18.3.1 + TypeScript + Vite 7.3.8（package-lock.json） |
 | 阅读 / 索引 | pdfjs-dist |
 | Markdown / 公式 | react-markdown + remark-gfm；论文精读另加 remark-math + rehype-katex（KaTeX） |
 | 带批注导出 | pdf-lib |
