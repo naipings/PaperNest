@@ -11,7 +11,12 @@ import type { DeepRead, DeepReadDetail } from "../../types";
 const COMPARE_LAYOUT_KEY = "papernest.deepread.compareLayout";
 
 /** 对照阅读：报告与原文各占半屏，顶栏可互换左右；只列出已关联论文库论文的任务。 */
-export function DeepReadCompare({ tasks, initialId, onExit }: { tasks: DeepRead[]; initialId: string; onExit(id: string): void }) {
+export function DeepReadCompare({ tasks, initialId, onSave, onExit }: {
+  tasks: DeepRead[];
+  initialId: string;
+  onSave(id: string, report: string): Promise<void>;
+  onExit(id: string): void;
+}) {
   const { data } = useLibrary();
   const readerRef = useRef<PdfReaderHandle>(null);
   const leaveAfterRef = useRef<(() => void) | undefined>(undefined);
@@ -99,7 +104,7 @@ export function DeepReadCompare({ tasks, initialId, onExit }: { tasks: DeepRead[
         <section className="deepread-compare-report" aria-label="精读报告">
           {detail?.task.id === taskId
             ? <DeepReadReportTab detail={detail} onEvidence={revealEvidence} onFigure={revealFigure} onSave={async report => {
-              await backend.deepreadSaveReport(taskId, report);
+              await onSave(taskId, report);
               setDetail(current => current?.task.id === taskId ? { ...current, report } : current);
             }} />
             : <div className="research-report-empty" role="status">{loading ? <><LoaderCircle className="spin" size={22} /><p>正在加载报告…</p></> : <p>报告加载失败，请切换任务后重试。</p>}</div>}

@@ -393,8 +393,13 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     ? !!matched.report.trim()
     : !!selected && (reportByTask.current.get(selected.id) ?? selected.status === "completed");
 
+  const saveReport = async (id: string, report: string) => {
+    await backend.deepreadSaveReport(id, report);
+    setDetail(current => current?.task.id === id ? { ...current, report } : current);
+  };
+
   if (compareId) {
-    return <DeepReadCompare tasks={tasks} initialId={compareId} onExit={id => {
+    return <DeepReadCompare tasks={tasks} initialId={compareId} onSave={saveReport} onExit={id => {
       setSelectedId(id);
       setCompareId(undefined);
     }} />;
@@ -565,10 +570,7 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
               <div className="deepread-detail-panel" id="deepread-detail-panel" role="tabpanel" aria-label={tab === "report" ? "精读报告" : "继续追问"} aria-busy={loadingDetail}>
               {loadingDetail && detail?.task.id !== selected.id && <div className="deepread-loading" role="status"><LoaderCircle className="spin" size={22} /><span>正在加载精读内容…</span></div>}
               {!loadingDetail && !detail && <div className="deepread-loading"><p>精读内容加载失败，请点击刷新重试。</p></div>}
-              {detail?.task.id === selected.id && tab === "report" && <DeepReadReportTab detail={detail} onReadingChange={onReadingChange} onSave={async report => {
-                await backend.deepreadSaveReport(selected.id, report);
-                setDetail(current => current?.task.id === selected.id ? { ...current, report } : current);
-              }} />}
+              {detail?.task.id === selected.id && tab === "report" && <DeepReadReportTab detail={detail} onReadingChange={onReadingChange} onSave={report => saveReport(selected.id, report)} />}
               {detail?.task.id === selected.id && tab === "chat" && (
                 <DeepReadChatTab
                   key={selected.id}

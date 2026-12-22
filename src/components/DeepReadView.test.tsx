@@ -2,19 +2,22 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DeepRead, DeepReadDetail } from "../types";
 
-const { get, list, remove, setRead, ask } = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), setRead: vi.fn(), ask: vi.fn() }));
+const { get, list, remove, setRead, ask, saveReport } = vi.hoisted(() => ({
+  get: vi.fn(), list: vi.fn(), remove: vi.fn(), setRead: vi.fn(), ask: vi.fn(), saveReport: vi.fn(),
+}));
 vi.mock("../services/backend", () => ({ isTauri: () => true, backend: {
   deepreadList: list, deepreadGet: get,
   deepreadAsk: ask,
+  deepreadSaveReport: saveReport,
   deepreadDelete: remove,
   deepreadSetRead: setRead,
   researchGetSettings: async () => ({ enabled: true, apiKeySaved: true }),
 } }));
-vi.mock("../state/LibraryContext", () => ({ useLibrary: () => ({ data: { papers: [], folders: [] }, refresh: vi.fn() }) }));
+vi.mock("../state/LibraryContext", () => ({ useLibrary: () => ({ data: { papers: [{ id: "paper-A" }], folders: [] }, refresh: vi.fn() }) }));
 vi.mock("./LlmTopbar", () => ({ fillFromPdf: vi.fn(), importPorts: {} }));
 vi.mock("../lib/pdfParagraphs", () => ({ extractPdfParagraphs: vi.fn() }));
 vi.mock("../lib/researchAttachments", () => ({ toBase64: vi.fn() }));
-vi.mock("./deepread/DeepReadCompare", () => ({ DeepReadCompare: () => null }));
+vi.mock("./PdfReader", async () => ({ PdfReader: (await import("react")).forwardRef(() => null) }));
 import { DeepReadView } from "./DeepReadView";
 
 const task = (id: string): DeepRead => ({
@@ -25,6 +28,33 @@ const task = (id: string): DeepRead => ({
 const detail = (id: string): DeepReadDetail => ({ task: task(id), report: `报告正文 ${id}`, messages: [], stagesDone: [], figures: [], paragraphs: [] });
 
 describe("精读任务切换", () => {
+  it("退出对照阅读后显示已保存的报告，继续编辑保留前一次修改", async () => {
+    const linked = { ...task("A"), sourceKind: "library" as const, paperId: "paper-A" };
+    let report = "第一段\n\n第二段";
+    list.mockResolvedValue([linked]);
+    get.mockImplementation(async () => ({ ...detail("A"), task: linked, report }));
+    saveReport.mockImplementation(async (_id: string, value: string) => { report = value; });
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("第一段");
+    fireEvent.click(screen.getByRole("button", { name: "对照阅读" }));
+    await screen.findByText("第一段");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByText("第一段"));
+    const first = screen.getByLabelText("编辑这段 Markdown");
+    fireEvent.change(first, { target: { value: "对照修改" } });
+    fireEvent.blur(first);
+    await screen.findByText("已保存");
+    fireEvent.click(screen.getByRole("button", { name: "退出对照" }));
+    await screen.findByText("对照修改");
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByText("第二段"));
+    const second = screen.getByLabelText("编辑这段 Markdown");
+    fireEvent.change(second, { target: { value: "普通修改" } });
+    fireEvent.blur(second);
+    await screen.findByText("已保存");
+    expect(report).toBe("对照修改\n\n普通修改");
+  });
+
   it("requires both confirmations before deleting and allows cancellation at either step", async () => {
     list.mockResolvedValue([task("A")]);
     get.mockResolvedValue(detail("A"));
