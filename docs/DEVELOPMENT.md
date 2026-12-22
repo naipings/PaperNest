@@ -469,6 +469,7 @@ flowchart TB
 |------|------|
 | 桌面壳 | Tauri 2.11.6（Cargo.lock） |
 | UI | React 18.3.1 + TypeScript + Vite 7.3.8（package-lock.json） |
+| 前端测试 | Vitest 4.1.12 + jsdom，项目和 DSH 测试运行时共用同一份 Vitest |
 | 阅读 / 索引 | pdfjs-dist |
 | Markdown / 公式 | react-markdown + remark-gfm；论文精读另加 remark-math + rehype-katex（KaTeX） |
 | 带批注导出 | pdf-lib |
@@ -484,7 +485,7 @@ flowchart TB
 
 ### 9.1 环境要求
 
-- Node.js 18+
+- Node.js 22.13+（本机验证版本 22.23.2）
 - Rust stable（Tauri 构建）
 - Windows 10/11
 
