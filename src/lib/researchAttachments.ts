@@ -61,7 +61,8 @@ async function xlsxText(bytes: Uint8Array) {
   const book = XLSX.read(bytes, { type: "array" });
   return book.SheetNames.flatMap(name => {
     const csv = XLSX.utils.sheet_to_csv(book.Sheets[name]);
-    return csv.trim() ? [`# ${name}\n${csv}`] : [];
+    // 空列也产生分隔符，单元格里的逗号则会被 CSV 引号包围。
+    return /[^,\s]/.test(csv) ? [`# ${name}\n${csv}`] : [];
   }).join("\n\n");
 }
 

@@ -609,7 +609,7 @@ paper_custom_field_values(paper_id, field_id, value_json, updated_at)
 
 Excel 附件由 `researchAttachments.ts` 读取，按工作表顺序提取 CSV 文本。`xlsx` 依赖使用 SheetJS 官方 CDN 的 0.20.3 发布包，安装时需能访问 `cdn.sheetjs.com`。
 
-PPTX 按页码解析幻灯片 XML 中的文本节点。工作表和幻灯片有正文时才加入标题，整份附件为空时提示没有可提取的文本。
+PPTX 按页码解析幻灯片 XML 中的文本节点。仅含空白和列分隔符的 CSV 视为空表。工作表和幻灯片有正文时才加入标题，整份附件为空时提示没有可提取的文本。
 
 ```text
 设置启用 + 页内「开始调研」

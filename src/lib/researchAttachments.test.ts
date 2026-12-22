@@ -16,11 +16,20 @@ it("提取工作簿的中文表名、数值和带逗号的单元格", async () =
   expect(result.text).toBe('# 实验\n方法,得分\n"A,B",91\n\n# 附录\n样本数,42');
 });
 
-it("空工作簿没有可提取的正文", async () => {
+it("只有多列空白单元格的工作簿没有可提取的正文", async () => {
   const book = utils.book_new();
-  utils.book_append_sheet(book, utils.aoa_to_sheet([]), "Sheet1");
+  utils.book_append_sheet(book, utils.aoa_to_sheet([["", ""], [" ", ""]]), "Sheet1");
   const bytes = write(book, { type: "array", bookType: "xlsx" });
   await expect(readAttachment(new File([bytes], "空白.xlsx"))).rejects.toThrow("没有可提取的文本");
+});
+
+it("仅包含逗号的单元格、零和布尔值都是有效正文", async () => {
+  const book = utils.book_new();
+  utils.book_append_sheet(book, utils.aoa_to_sheet([[","]]), "符号");
+  utils.book_append_sheet(book, utils.aoa_to_sheet([[0, false]]), "数据");
+  const bytes = write(book, { type: "array", bookType: "xlsx" });
+  const result = await readAttachment(new File([bytes], "有效.xlsx"));
+  expect(result.text).toBe('# 符号\n","\n\n# 数据\n0,FALSE');
 });
 
 it("提取幻灯片文本时保留数学符号、解码转义字符并跳过空白页", async () => {
