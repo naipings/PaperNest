@@ -59,13 +59,13 @@ async function docxText(bytes: Uint8Array) {
 async function xlsxText(bytes: Uint8Array) {
   const XLSX = await import("xlsx");
   const book = XLSX.read(bytes, { type: "array" });
-  return book.SheetNames.map(name => {
-    const sheet = book.Sheets[name];
-    return `# ${name}\n${XLSX.utils.sheet_to_csv(sheet)}`;
+  return book.SheetNames.flatMap(name => {
+    const csv = XLSX.utils.sheet_to_csv(book.Sheets[name]);
+    return csv.trim() ? [`# ${name}\n${csv}`] : [];
   }).join("\n\n");
 }
 
-/** pptx 没有轻量解析库，直接从 slide XML 里取 <a:t> 文本节点。 */
+/** 按幻灯片顺序提取 DrawingML 文本节点。 */
 async function pptxText(bytes: Uint8Array) {
   const JSZip = (await import("jszip")).default;
   const zip = await JSZip.loadAsync(bytes);
@@ -73,10 +73,13 @@ async function pptxText(bytes: Uint8Array) {
     .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const out: string[] = [];
+  const parser = new DOMParser();
   for (const name of slides) {
     const xml = await zip.files[name].async("string");
-    const texts = [...xml.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map(match => match[1]);
-    out.push(`# ${name.replace("ppt/slides/", "")}\n${texts.join(" ")}`);
+    const slide = parser.parseFromString(xml, "application/xml");
+    if (slide.querySelector("parsererror")) throw new Error(`无法解析幻灯片 ${name}`);
+    const text = Array.from(slide.getElementsByTagNameNS("*", "t"), node => node.textContent).join(" ");
+    if (text.trim()) out.push(`# ${name.replace("ppt/slides/", "")}\n${text}`);
   }
   return out.join("\n\n");
 }
