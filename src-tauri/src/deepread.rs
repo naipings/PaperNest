@@ -435,14 +435,12 @@ fn strip_section_index(text: &str) -> &str {
       index += 1;
     }
     while index < chars.len() && chars[index].1 == '.' {
-      let mark = index;
       index += 1;
       let after_dot = index;
       while index < chars.len() && chars[index].1.is_ascii_digit() {
         index += 1;
       }
       if index == after_dot {
-        index = mark;
         break;
       }
     }
@@ -478,21 +476,20 @@ fn appendix_kind(heading: &str) -> SectionKind {
   }
 }
 
+fn section_number(text: &str) -> Option<(&str, bool)> {
+  let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+  if digits == 0 {
+    return None;
+  }
+  let (number, rest) = text.split_at(digits);
+  let subsection = rest.strip_prefix('.').is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()));
+  Some((number, subsection))
+}
+
 fn top_level_numbered(text: &str) -> bool {
   let trimmed = text.trim();
-  let bytes = trimmed.as_bytes();
-  if bytes.first().is_none_or(|c| !c.is_ascii_digit()) {
+  if !matches!(section_number(trimmed), Some((_, false))) {
     return false;
-  }
-  let mut index = 0usize;
-  while index < bytes.len() && bytes[index].is_ascii_digit() {
-    index += 1;
-  }
-  if index < bytes.len() && bytes[index] == b'.' {
-    let next = index + 1;
-    if next < bytes.len() && bytes[next].is_ascii_digit() {
-      return false;
-    }
   }
   let body = strip_section_index(trimmed);
   let words = body.split_whitespace().count();
@@ -568,8 +565,16 @@ fn section_spans(all: &[Candidate<'_>]) -> Vec<(SectionKind, std::ops::Range<usi
   let mut spans = Vec::new();
   let mut start = 0usize;
   let mut kind = SectionKind::Front;
+  let mut parent = None;
   for (index, item) in all.iter().enumerate() {
     let Some(next) = heading_kind(item.text) else { continue };
+    // 3.1 Analysis 等小节按同编号的一级章节分配，标题关键词不单独切换阶段。
+    match section_number(item.text) {
+      Some((number, true)) if parent == Some(number) => continue,
+      Some((number, false)) => parent = Some(number),
+      _ if next == kind => continue,
+      _ => parent = None,
+    }
     if index > start {
       spans.push((kind, start..index));
     }
@@ -614,19 +619,13 @@ pub(crate) fn stage_evidence_pack(pages: &[SectionPage], stage_key: &str) -> Str
 /// 选图计划用的正文。有章节时去掉参考文献，其余整段保留。
 pub(crate) fn paper_for_plan(pages: &[SectionPage]) -> String {
   let all = candidates(pages);
-  let full = all.iter().map(Candidate::block).collect::<Vec<_>>().join("\n\n");
-  let spans = section_spans(&all);
-  if spans.iter().all(|(kind, _)| *kind == SectionKind::Front) {
-    return full;
-  }
-  let kept = spans
+  section_spans(&all)
     .iter()
     .filter(|(kind, _)| *kind != SectionKind::References)
     .flat_map(|(_, range)| range.clone().map(|index| &all[index]))
     .map(Candidate::block)
     .collect::<Vec<_>>()
-    .join("\n\n");
-  if kept.is_empty() { full } else { kept }
+    .join("\n\n")
 }
 
 pub(crate) fn section_candidates(pages: &[SectionPage]) -> String {
@@ -991,23 +990,28 @@ async fn generate(pool: &SqlitePool, paths: &RunPaths, settings: &ResearchLlmSet
 
 async fn run_task(pool: SqlitePool, paths: RunPaths, settings: ResearchLlmSettings, task: DeepRead) {
   let outcome = generate(&pool, &paths, &settings, &task).await;
+  if let Err(error) = save_run_result(&pool, &task.id, &settings.model, outcome).await {
+    eprintln!("deepread {}: 写入运行结果失败：{error}", task.id);
+  }
   control().tokens.lock().await.remove(&task.id);
+}
+
+async fn save_run_result(pool: &SqlitePool, id: &str, model: &str, outcome: Result<Vec<String>>) -> Result<()> {
   let now = Utc::now().to_rfc3339();
   let query = match &outcome {
-    Ok(validation) => sqlx::query("UPDATE deep_reads SET status='completed', stage=NULL, error=NULL, validation_json=?, model=?, updated_at=? WHERE id=?")
+    Ok(validation) => sqlx::query("UPDATE deep_reads SET status='completed', stage=NULL, error=NULL, report_read=0, validation_json=?, model=?, updated_at=? WHERE id=?")
       .bind(serde_json::json!(validation).to_string())
-      .bind(&settings.model)
+      .bind(model)
       .bind(&now)
-      .bind(&task.id),
+      .bind(id),
     Err(error) => sqlx::query("UPDATE deep_reads SET status=?, stage=NULL, error=?, updated_at=? WHERE id=?")
       .bind(if error == CANCELLED { "cancelled" } else { "failed" })
       .bind(error)
       .bind(&now)
-      .bind(&task.id),
+      .bind(id),
   };
-  if let Err(error) = query.execute(&pool).await {
-    eprintln!("deepread {}: 写入运行结果失败：{error}", task.id);
-  }
+  query.execute(pool).await.map_err(err)?;
+  Ok(())
 }
 
 #[tauri::command]
@@ -1515,6 +1519,9 @@ mod tests {
       assert!(set_report_read(&pool, &root, &id, true).await.unwrap().read);
       let updated_at: String = sqlx::query_scalar("SELECT updated_at FROM deep_reads WHERE id=?").bind(&id).fetch_one(&pool).await.unwrap();
       assert_eq!(updated_at, "t");
+      save_run_result(&pool, &id, "test", Ok(vec![])).await.unwrap();
+      assert!(!load_task(&pool, &root, &id).await.unwrap().read);
+      assert!(set_report_read(&pool, &root, &id, true).await.unwrap().read);
       assert!(!set_report_read(&pool, &root, &id, false).await.unwrap().read);
     });
   }
@@ -1654,6 +1661,27 @@ mod tests {
     assert!(how_pack.contains("Hierarchical Memory Organization"));
     assert!(!how_pack.contains("flat memory"));
     assert!(stage_evidence_pack(&pages(&[(3, &["The Proposed Method", "The update writes MemoryUnits."])]), "how").contains("MemoryUnits"));
+  }
+
+  #[test]
+  fn dotted_headings_route_experiments_and_exclude_references() {
+    let paper = pages(&[(1, &["3. Method", "4. Experiments", "Scores on X", "5. References", "[1] Smith"])]);
+    assert!(stage_evidence_pack(&paper, "experiment").contains("Scores on X"));
+    assert!(!stage_evidence_pack(&paper, "how").contains("Scores on X"));
+    assert!(!paper_for_plan(&paper).contains("[1] Smith"));
+    assert!(!stage_evidence_pack(&paper, "experiment").contains("[1] Smith"));
+    assert!(paper_for_plan(&pages(&[(1, &["References", "[1] Smith"])])).is_empty());
+  }
+
+  #[test]
+  fn numbered_subsections_keep_their_parent_stage() {
+    let paper = pages(&[(1, &["3 The Proposed Method", "Algorithm 1", "3.1 Analysis", "$x = y$", "4 Experiments", "4.1 Model settings", "Batch size 32"])]);
+    let how = stage_evidence_pack(&paper, "how");
+    let experiments = stage_evidence_pack(&paper, "experiment");
+    assert!(how.contains("$x = y$"));
+    assert!(!experiments.contains("$x = y$"));
+    assert!(experiments.contains("Batch size 32"));
+    assert!(!how.contains("Batch size 32"));
   }
 
   #[test]

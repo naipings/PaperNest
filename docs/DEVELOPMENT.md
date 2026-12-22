@@ -670,9 +670,11 @@ codex mcp add papernest -- "<path>/papernest-mcp.exe"
        figures：随包 pdffigures2 提取图表 → figures/*.png + figure_manifest.json
        visuals：逐图多模态预读（图片 + 相邻页与引用段落）→ visuals/NNNN.json → visual_analysis.json
        visual_plan：全局选图计划，plan_problems 不通过时修正一次 → visual_plan.json
-       五节：阶段关键词选段（预算 48000 字减图表惩罚）+ 章节候选 + 已生成前文 + 预读与计划 + skill 提示词
+       五节：按阶段选取完整章节 + 章节候选 + 已生成前文 + 预读与计划 + skill 提示词
+             同编号小节随一级章节分配。写作与选图均排除参考文献，无章节标题时使用全文。
              → 流式生成 → stages/<key>.md（已存在则跳过，支持继续生成）
        拼装 report.md → validate_report（五节顺序、证据锚点、公式定界符、TODO、插图来源、计划覆盖）
+       生成成功后写入校验结果、模型和完成时间，并将新报告标为未读。
   → deepread_ask：报告全文 + 按问题关键词选段（40000 字）+ 最近 12 条对话
        切回未完成的追问时显示对话。当前任务每次读取完成后间隔 800 毫秒再刷新，切换任务时丢弃旧请求的结果。
        有已启用 skill 时走工具循环（load_skill / read_skill_file，最多 8 轮），见 §17
