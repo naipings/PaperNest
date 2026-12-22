@@ -6,6 +6,8 @@ import { extractPdfParagraphs } from "../lib/pdfParagraphs";
 import { toBase64 } from "../lib/researchAttachments";
 import { resolveImportedPaper } from "../lib/importDecisions";
 import { fillFromPdf, importPorts } from "./LlmTopbar";
+import { FilterMenu } from "./FilterMenu";
+import { filterDeepReads, parseDeepReadFacet } from "../lib/deepReadFilter";
 import { DeepReadNewCard } from "./deepread/DeepReadNewCard";
 import { DeepReadReportTab, stageLabel } from "./deepread/DeepReadReportTab";
 import { DeepReadChatTab } from "./deepread/DeepReadChatTab";
@@ -53,7 +55,9 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
-  const [answering, setAnswering] = useState(false);
+  const [pendingAskId, setPendingAskId] = useState<string>();
+  const askEpoch = useRef(0);
+  const resumedAsk = useRef<string>();
   const [copied, setCopied] = useState(false);
   const [compareId, setCompareId] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -62,9 +66,39 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
   const [detailRevision, setDetailRevision] = useState(0);
   const [moreOpen, setMoreOpen] = useState(false);
   const [reading, setReading] = useState(false);
+  const [taskQuery, setTaskQuery] = useState("");
+  const [taskFacet, setTaskFacet] = useState("all");
   const moreRef = useRef<HTMLDivElement>(null);
   const reportByTask = useRef(new Map<string, boolean>());
   const selected = tasks.find(task => task.id === selectedId);
+  const visibleTasks = useMemo(
+    () => filterDeepReads(tasks, data?.papers ?? [], taskQuery, parseDeepReadFacet(taskFacet)),
+    [tasks, data?.papers, taskQuery, taskFacet],
+  );
+  const taskFilterGroups = useMemo(() => {
+    const used = new Set(tasks.flatMap(task => {
+      const categoryId = data?.papers.find(paper => paper.id === task.paperId && !paper.deletedAt)?.categoryId;
+      return categoryId ? [categoryId] : [];
+    }));
+    const categories = (data?.categories ?? []).filter(category => used.has(category.id));
+    const uncategorized = tasks.some(task => !data?.papers.find(paper => paper.id === task.paperId && !paper.deletedAt)?.categoryId);
+    return [
+      { options: [{ id: "all", label: "全部精读" }] },
+      { title: "任务", options: [
+        { id: "task:unread", label: "未读报告" },
+        { id: "task:read", label: "已读报告" },
+        { id: "task:active", label: "进行中" },
+        { id: "task:draft", label: "待生成" },
+        { id: "task:failed", label: "失败或已停止" },
+      ] },
+      { title: "主领域", options: [
+        ...categories.map(category => ({ id: `category:${category.id}`, label: category.name })),
+        ...(uncategorized ? [{ id: "category:none", label: "未分类或未入库" }] : []),
+      ] },
+    ];
+  }, [tasks, data?.papers, data?.categories]);
+  const filtering = taskQuery.trim() !== "" || taskFacet !== "all";
+  const answering = pendingAskId === selected?.id || (detail?.task.id === selected?.id && !!detail?.asking);
   const onReadingChange = useCallback((next: boolean) => setReading(next), []);
 
   useEffect(() => {
@@ -117,6 +151,25 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     });
     return () => { current = false; };
   }, [selectedId, selected?.updatedAt, detailRevision, showError]);
+
+  useEffect(() => {
+    if (!selectedId || !detail?.asking || detail.task.id !== selectedId || resumedAsk.current === selectedId) return;
+    resumedAsk.current = selectedId;
+    setTab("chat");
+  }, [detail?.asking, detail?.task.id, selectedId]);
+
+  useEffect(() => {
+    if (!answering || !selectedId) return;
+    const epoch = askEpoch.current;
+    const id = selectedId;
+    const timer = window.setInterval(() => {
+      void backend.deepreadGet(id).then(next => {
+        if (askEpoch.current !== epoch) return;
+        setDetail(current => !current || current.task.id === id ? next : current);
+      }).catch(showError);
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [answering, selectedId, showError]);
 
   const hasActive = tasks.some(isActive);
 
@@ -211,6 +264,18 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     }
   };
 
+  const setRead = async (task: DeepRead, read: boolean) => {
+    const previous = task.read;
+    setTasks(current => current.map(item => item.id === task.id ? { ...item, read } : item));
+    try {
+      const next = await backend.deepreadSetRead(task.id, read);
+      setTasks(current => current.map(item => item.id === next.id ? next : item));
+    } catch (error) {
+      setTasks(current => current.map(item => item.id === task.id ? { ...item, read: previous } : item));
+      showError(error);
+    }
+  };
+
   const remove = async (id: string) => {
     setDeleting(true);
     try {
@@ -228,16 +293,30 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
 
   const ask = async (question: string) => {
     if (!selected) return false;
-    setAnswering(true);
+    const id = selected.id;
+    setPendingAskId(id);
+    setTab("chat");
+    setDetail(current => {
+      if (!current || current.task.id !== id) return current;
+      return { ...current, asking: true, messages: [...current.messages, { role: "user", content: question, createdAt: new Date().toISOString() }] };
+    });
     try {
-      const next = await backend.deepreadAsk(selected.id, question);
+      const next = await backend.deepreadAsk(id, question);
+      askEpoch.current += 1;
       setDetail(current => current?.task.id === next.task.id ? next : current);
       return true;
     } catch (error) {
+      askEpoch.current += 1;
       showError(error);
+      try {
+        const next = await backend.deepreadGet(id);
+        setDetail(current => current?.task.id === id ? next : current);
+      } catch (reloadError) {
+        showError(reloadError);
+      }
       return false;
     } finally {
-      setAnswering(false);
+      setPendingAskId(current => current === id ? undefined : current);
     }
   };
 
@@ -372,11 +451,15 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
       <div className="research-layout deepread-layout">
         <aside className="research-sidebar">
           <section className="research-history" aria-labelledby="deepread-history-heading">
-            <div className="deepread-history-head"><h3 id="deepread-history-heading">精读任务</h3><span>{tasks.length} 篇</span></div>
+            <div className="deepread-history-head"><h3 id="deepread-history-heading">精读任务</h3><span>{filtering ? `${visibleTasks.length}/${tasks.length}` : tasks.length} 篇</span></div>
+            <div className="deepread-task-filter">
+              <input aria-label="搜索精读" placeholder="搜索标题" value={taskQuery} onChange={event => setTaskQuery(event.target.value)} />
+              <FilterMenu value={taskFacet} groups={taskFilterGroups} onChange={setTaskFacet} />
+            </div>
             <ul className="research-session-list">
-              {tasks.map(task => (
+              {visibleTasks.map(task => (
                 <li key={task.id}>
-                  <button type="button" aria-current={selectedId === task.id ? "true" : undefined} title={task.title} className={`research-session-item${selectedId === task.id ? " active" : ""}`} onClick={() => { setSelectedId(task.id); setTab("report"); setMoreOpen(false); setCopied(false); }}>
+                  <button type="button" aria-current={selectedId === task.id ? "true" : undefined} title={task.title} className={`research-session-item${selectedId === task.id ? " active" : ""}${task.status === "completed" ? " has-read-mark" : ""}`} onClick={() => { setSelectedId(task.id); setTab("report"); setMoreOpen(false); setCopied(false); }}>
                     <span className="research-session-item-top">
                       <strong>{task.title}</strong>
                       <span className={`research-session-status ${STATUS_CLASS[task.status]}`}>{STATUS_LABEL[task.status]}</span>
@@ -386,12 +469,18 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
                       {task.status === "running" && task.stage ? ` · ${stageLabel(task.stage)}` : ""}
                     </small>
                   </button>
+                  {task.status === "completed" && (
+                    <button type="button" className={`deepread-read-mark${task.read ? " is-read" : ""}`} aria-pressed={task.read} aria-label={`${task.read ? "标为未读" : "标为已读"}：${task.title}`} onClick={() => void setRead(task, !task.read)}>
+                      {task.read ? "已读" : "未读"}
+                    </button>
+                  )}
                   <button type="button" className="ghost icon-only research-session-delete" disabled={isActive(task) || answering || deleting} title="删除精读任务" aria-label={`删除精读：${task.title}`} onClick={() => { setNotice(""); setDeletePrompt({ task, confirmed: false }); }}>
                     <Trash2 size={14} />
                   </button>
                 </li>
               ))}
               {!tasks.length && <li className="research-session-empty">还没有精读任务<br />点击「新建精读」选择论文。</li>}
+              {!!tasks.length && !visibleTasks.length && <li className="research-session-empty">没有符合筛选的精读</li>}
             </ul>
           </section>
         </aside>
@@ -401,7 +490,7 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
             <>
               <header className="research-detail-header">
                 <div>
-                  <div className="deepread-document-meta"><span className={`research-session-status ${STATUS_CLASS[selected.status]}`}>{STATUS_LABEL[selected.status]}</span><span>{selected.sourceKind === "external" ? "本地 PDF" : "来自论文库"}</span><span>{formatTime(selected.updatedAt)}</span></div>
+                  <div className="deepread-document-meta"><span className={`research-session-status ${STATUS_CLASS[selected.status]}`}>{STATUS_LABEL[selected.status]}</span>{selected.status === "completed" && <button type="button" className={`deepread-read-mark${selected.read ? " is-read" : ""}`} aria-pressed={selected.read} aria-label={`${selected.read ? "标为未读" : "标为已读"}：${selected.title}`} onClick={() => void setRead(selected, !selected.read)}>{selected.read ? "已读" : "未读"}</button>}<span>{selected.sourceKind === "external" ? "本地 PDF" : "来自论文库"}</span><span>{formatTime(selected.updatedAt)}</span></div>
                   <h2>{selected.title}</h2>
                   <p title={selected.sourceName}>{selected.model || selected.sourceName}</p>
                 </div>

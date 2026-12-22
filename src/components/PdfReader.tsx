@@ -548,7 +548,14 @@ export const PdfReader = forwardRef<PdfReaderHandle, { paper: Paper; onBack(): v
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target;
-      if (target instanceof HTMLElement && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (target instanceof HTMLElement && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+      if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.defaultPrevented) {
+        const stage = stageRef.current;
+        if (stage && !(target instanceof HTMLElement && foreignScroll(target, stage))) {
+          event.preventDefault();
+          stage.scrollBy({ top: event.key === "ArrowDown" ? 100 : -100 });
+        }
+      }
       if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "z") {
         event.preventDefault();
         void undoAnnotation();
@@ -919,6 +926,17 @@ function hexColor(hex: string) {
 
 function safeName(name: string) {
   return name.replace(/[<>:"/\\|?*]+/g, "_").slice(0, 90);
+}
+
+function foreignScroll(node: HTMLElement, stage: HTMLElement) {
+  if (stage.contains(node)) return false;
+  let current: HTMLElement | null = node;
+  while (current && current !== document.body && current !== document.documentElement) {
+    const overflow = getComputedStyle(current).overflowY;
+    if ((overflow === "auto" || overflow === "scroll") && current.scrollHeight > current.clientHeight + 1) return true;
+    current = current.parentElement;
+  }
+  return false;
 }
 
 function representativeSentence(pageText: string | undefined, phrase: string, fallback: string) {

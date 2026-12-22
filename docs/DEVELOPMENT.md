@@ -350,7 +350,7 @@ paperReader/
 | `Folder` | `folders` | 名称、`parent_id`、排序；可嵌套 |
 | `Paper.folderId` | `papers.folder_id` | 每篇至多一个文件夹；`NULL` 为未归档 |
 | `PaperExplain` | `paper_explains` | 按 `paper_id` 缓存解读稿 JSON 与多轮对话 |
-| `DeepRead` | `deep_reads` | 精读任务：`paper_id`（论文删除后置空）、来源 `library`/`external`、状态与当前阶段、校验问题、追问记录（回答附所用 skill）；文件在 `deepread/<id>/` |
+| `DeepRead` | `deep_reads` | 精读任务：`paper_id`（论文删除后置空）、来源 `library`/`external`、状态与当前阶段、`report_read`（已完成报告的已读标记，默认未读）、校验问题、追问记录（回答附所用 skill）；文件在 `deepread/<id>/` |
 | `SkillEntry` | `skills` | 主键为目录名；frontmatter 名称与描述、`skill`/`shared`、含脚本、启用、引用目录、来源仓库与路径、本地与最新上游 tree SHA；文件在 `skills/<目录名>/` |
 
 ### 5.2 主领域与子领域预设

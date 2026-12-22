@@ -511,6 +511,10 @@ export const backend = {
     if (!isTauri()) return [];
     return invoke("deepread_list");
   },
+  async deepreadSetRead(id: string, read: boolean): Promise<DeepRead> {
+    if (!isTauri()) throw new Error("浏览器预览模式不支持论文精读");
+    return invoke("deepread_set_read", { id, read });
+  },
   async deepreadSaveReport(id: string, report: string): Promise<void> {
     if (!isTauri()) throw new Error("浏览器预览模式不支持论文精读");
     return invoke("deepread_save_report", { id, report });

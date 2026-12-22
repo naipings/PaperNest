@@ -2,10 +2,11 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DeepRead, DeepReadDetail } from "../types";
 
-const { get, list, remove } = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn() }));
+const { get, list, remove, setRead } = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), setRead: vi.fn() }));
 vi.mock("../services/backend", () => ({ isTauri: () => true, backend: {
   deepreadList: list, deepreadGet: get,
   deepreadDelete: remove,
+  deepreadSetRead: setRead,
   researchGetSettings: async () => ({ enabled: true, apiKeySaved: true }),
 } }));
 vi.mock("../state/LibraryContext", () => ({ useLibrary: () => ({ data: { papers: [], folders: [] }, refresh: vi.fn() }) }));
@@ -17,7 +18,7 @@ import { DeepReadView } from "./DeepReadView";
 
 const task = (id: string): DeepRead => ({
   id, paperId: null, sourceKind: "external", title: `论文 ${id}`, sourceName: `${id}.pdf`,
-  workspacePath: id, status: "completed", stage: null, error: null, validation: [], model: null,
+  workspacePath: id, status: "completed", stage: null, error: null, validation: [], model: null, read: false,
   createdAt: "2026-10-15T01:00:00Z", updatedAt: "2026-10-15T01:00:00Z",
 });
 const detail = (id: string): DeepReadDetail => ({ task: task(id), report: `报告正文 ${id}`, messages: [], stagesDone: [], figures: [], paragraphs: [] });
@@ -96,6 +97,40 @@ describe("精读任务切换", () => {
     report!.scrollTop = 0;
     fireEvent.scroll(report!);
     expect(container.querySelector(".deepread-main")).not.toHaveClass("is-reading");
+  });
+
+  it("已完成报告可从未读标为已读", async () => {
+    list.mockResolvedValue([task("A")]);
+    get.mockResolvedValue(detail("A"));
+    setRead.mockImplementation(async (id: string, read: boolean) => ({ ...task(id), read }));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("报告正文 A");
+    fireEvent.click(screen.getAllByRole("button", { name: "标为已读：论文 A" })[0]);
+    expect(await screen.findAllByRole("button", { name: "标为未读：论文 A" })).toHaveLength(2);
+    expect(setRead).toHaveBeenCalledWith("A", true);
+  });
+
+  it("按标题筛掉其他精读，右侧仍保留当前报告", async () => {
+    list.mockResolvedValue([task("A"), task("B")]);
+    get.mockResolvedValue(detail("A"));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("报告正文 A");
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索精读" }), { target: { value: "论文 B" } });
+    expect(screen.queryByRole("button", { name: /论文 A 已完成/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /论文 B 已完成/ })).toBeInTheDocument();
+    expect(screen.getByText("报告正文 A")).toBeInTheDocument();
+  });
+
+  it("回到正在追问的任务时仍显示问题和回答进度", async () => {
+    list.mockResolvedValue([task("A")]);
+    get.mockResolvedValue({
+      ...detail("A"),
+      asking: true,
+      messages: [{ role: "user", content: "这篇方法的输入是什么？", createdAt: "2026-10-27T01:00:00Z" }],
+    });
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    expect(await screen.findByText("这篇方法的输入是什么？")).toBeInTheDocument();
+    expect(screen.getByText("正在回答…")).toBeInTheDocument();
   });
 
   it("closes the report actions menu with Escape or an outside click", async () => {

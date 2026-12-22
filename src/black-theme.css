@@ -71,7 +71,10 @@
 :root[data-ui-theme="black"][data-theme="dark"] .reader-screen:not(.pdf-original-colors) .canvasWrapper { filter: invert(1) hue-rotate(180deg) brightness(.82); }
 :root[data-ui-theme="black"][data-theme="dark"] .reader-screen:not(.pdf-original-colors) .continuous-page-host,
 :root[data-ui-theme="black"][data-theme="dark"] .reader-screen:not(.pdf-original-colors) .pdfViewer .page { background: #000; box-shadow: none; }
-:root[data-ui-theme="black"][data-theme="dark"] .deepread-figure { filter: brightness(.72); border-color: var(--line); }
+:root[data-ui-theme="black"][data-theme="dark"] .deepread-task-filter .filter-menu-panel { background: #161616; color: var(--text); box-shadow: 0 10px 28px #00000099; }
+:root[data-ui-theme="black"][data-theme="dark"] .deepread-figure { filter: none; background: #fff; border-color: #d0d0d0; }
+:root[data-ui-theme="black"][data-theme="dark"] .deepread-read-mark { color: #d7b08a; background: #141414; }
+:root[data-ui-theme="black"][data-theme="dark"] .deepread-read-mark.is-read { color: #83bda3; }
 :root[data-ui-theme="black"][data-theme="dark"] .reader-toolbar button:is(:hover, .active) { background: #202020; color: var(--text); }
 :root[data-ui-theme="black"][data-theme="dark"] .markdown-body :is(th, td, pre, code) { border-color: var(--line); }
 :root[data-ui-theme="black"][data-theme="dark"] .calendar-day time { color: #aaa; }

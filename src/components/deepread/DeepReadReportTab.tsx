@@ -1,6 +1,7 @@
 import { useEffect, useRef, type UIEvent } from "react";
 import { AlertTriangle, BookOpen, Check, LoaderCircle } from "lucide-react";
 import type { DeepReadDetail } from "../../types";
+import { useLibrary } from "../../state/LibraryContext";
 import { DeepReadMarkdown } from "./DeepReadMarkdown";
 import { MarkdownLiveEditor } from "../MarkdownLiveEditor";
 
@@ -29,7 +30,10 @@ export function DeepReadReportTab({ detail, onEvidence, onFigure, onReadingChang
   onReadingChange?(reading: boolean): void;
   onSave?(report: string): Promise<void>;
 }) {
-  const { task, report, stagesDone } = detail;
+  const { data } = useLibrary();
+  const { task, report, stagesDone, figures } = detail;
+  const paperPdf = data?.papers.find(item => item.id === task.paperId)?.pdfPath;
+  const pdfPath = paperPdf || `deepread/${task.id}/source.pdf`;
   const active = task.status === "running" || task.status === "queued";
   const runningKey = task.stage?.split(":")[0];
   const reading = useRef(false);
@@ -76,7 +80,7 @@ export function DeepReadReportTab({ detail, onEvidence, onFigure, onReadingChang
             text={report}
             editable={!active}
             onSave={onSave}
-            render={source => <DeepReadMarkdown text={source} taskId={task.id} onEvidence={onEvidence} onFigure={onFigure} />}
+            render={source => <DeepReadMarkdown text={source} taskId={task.id} figures={figures} pdfPath={pdfPath} onEvidence={onEvidence} onFigure={onFigure} />}
           />
         </article>
       ) : (

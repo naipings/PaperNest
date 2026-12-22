@@ -15,10 +15,11 @@ export function DeepReadChatTab({ messages, canAsk, answering, onAsk, onDeleteTu
   const [draft, setDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  const tail = messages.at(-1)?.content.length ?? 0;
   useEffect(() => {
     const flow = bottomRef.current?.parentElement;
     if (flow) flow.scrollTop = flow.scrollHeight;
-  }, [messages.length, answering]);
+  }, [messages.length, answering, tail]);
 
   const send = async () => {
     const question = draft.trim();

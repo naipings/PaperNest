@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DeepReadMarkdown } from "./DeepReadMarkdown";
@@ -41,7 +41,17 @@ describe("deep-read report figures", () => {
     fireEvent.click(screen.getByRole("link", { name: "Page 3, Fig. 2" }));
     expect(onEvidence).toHaveBeenCalledWith("Page 3, Fig. 2");
     fireEvent.click(await screen.findByRole("img", { name: "图 2" }));
-    expect(onFigure).toHaveBeenCalledWith("figures/paper-Figure2-1.png");
+    await waitFor(() => expect(onFigure).toHaveBeenCalledWith("figures/paper-Figure2-1.png"));
+  });
+
+  it("opens a figure on double click and does not jump when compare mode is active", async () => {
+    vi.spyOn(backend, "readPdf").mockResolvedValue(new Uint8Array([137, 80, 78, 71]));
+    Object.assign(URL, { createObjectURL: vi.fn(() => "blob:figure"), revokeObjectURL: vi.fn() });
+    const onFigure = vi.fn();
+    render(<DeepReadMarkdown taskId="t1" text={"![图 2](figures/paper-Figure2-1.png)"} onFigure={onFigure} />);
+    fireEvent.doubleClick(await screen.findByRole("img", { name: "图 2" }));
+    expect(await screen.findByRole("dialog", { name: "放大插图" })).toBeInTheDocument();
+    expect(onFigure).not.toHaveBeenCalled();
   });
 
   it("keeps evidence as plain text outside compare mode", () => {

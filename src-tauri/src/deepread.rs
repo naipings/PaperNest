@@ -14,7 +14,6 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, Semaphore};
 
 const SKILL_PROMPT: &str = include_str!("deepread_skill/skill.md");
-const MAX_INPUT_CHARS: usize = 120_000;
 const STAGE_MAX_TOKENS: u32 = 8_000;
 const STAGE_TIMEOUT_SECS: u64 = 300;
 const ASK_MAX_TOKENS: u32 = 3_000;
@@ -29,8 +28,6 @@ pub(crate) struct ReportStage {
   pub key: &'static str,
   heading: &'static str,
   description: &'static str,
-  keywords: &'static [&'static str],
-  always_keywords: &'static [&'static str],
 }
 
 pub(crate) const REPORT_STAGES: [ReportStage; 5] = [
@@ -38,43 +35,40 @@ pub(crate) const REPORT_STAGES: [ReportStage; 5] = [
     key: "what",
     heading: "## 1. What：做了什么",
     description: "说明具体任务、输入输出、核心做法与贡献。建议 200–350 字，不提前展开方法和实验。",
-    keywords: &["abstract", "contribution", "propose", "task"],
-    always_keywords: &["abstract"],
   },
   ReportStage {
     key: "why",
     heading: "## 2. Why：为什么做",
     description: "已有方法→具体不足→作者观察或启发→设计目标；区分作者陈述与推断。建议 300–500 字。",
-    keywords: &["introduction", "related work", "motivation", "challenge", "problem", "limitation"],
-    always_keywords: &["abstract"],
   },
   ReportStage {
     key: "how",
     heading: "## 3. How：如何实现",
-    description: "详细展开输入→表征构造→关键模块→训练/优化→推理输出，每个核心模块讲清输入输出、内部操作、设计理由和与前后步骤的关系，关键公式就地定义符号。技术路线图按照全局计划去重后尽量全部展示，先交代如何读图，再结合模块、箭头和流程讲解；总览图与局部机制图通常互补。区分训练和推理，不能仅概述模块名称或省略核心技术细节。建议 1200–2000 字，复杂方法按需要扩展。",
-    keywords: &["method", "approach", "model", "algorithm", "training", "loss", "equation", "feature", "network", "inference"],
-    always_keywords: &["abstract"],
+    description: "详细展开输入→表征构造→关键模块→训练/优化→推理输出，每个核心模块讲清输入输出、内部操作、设计理由和与前后步骤的关系，关键公式就地定义符号。技术路线图按照全局计划去重后尽量全部展示，先交代如何读图，再结合模块、箭头和流程讲解；总览图与局部机制图通常互补。区分训练和推理，不能仅概述模块名称或省略核心技术细节。正文和附录中的提示词模板、算法步骤和补充机制按出现顺序说明其输入、作用和关键约束，引用原文短语，不必逐字抄完整模板。证据包里出现的公式和算法按原文讲解，不要改写成论文没有的记号，也不要声称这些内容未进入证据包。建议 1200–2000 字，复杂方法按需要扩展。",
   },
   ReportStage {
     key: "experiment",
     heading: "## 4. Experiment：如何证明有效",
-    description: "按作者目标选择实验：待验证主张→设置/基线/指标→关键结果→结论及边界。不要罗列全部实验。建议 500–800 字。",
-    keywords: &["experiment", "results", "dataset", "baseline", "evaluation", "metric", "ablation", "table", "performance", "efficiency"],
-    always_keywords: &["abstract"],
+    description: "按作者目标介绍实验：待验证主张→设置/基线/指标→关键结果→结论及边界。正文和附录中的每项实验都要介绍，不能只留主实验。建议写清各项。",
   },
   ReportStage {
     key: "question",
     heading: "## 5. Question：评价与疑问",
     description: "给出独立评价，区分作者局限与自己的推断；讨论影响主张的 2–4 个问题并提出可验证的补充实验。建议 300–500 字。",
-    keywords: &["discussion", "conclusion", "limitation", "future", "failure", "baseline", "cost", "assumption"],
-    always_keywords: &["abstract", "conclusion"],
   },
 ];
 
-const SECTION_PATTERNS: [&str; 16] = [
-  "abstract", "introduction", "related work", "background", "method", "methodology", "approach", "experiment",
-  "experiments", "results", "analysis", "discussion", "limitation", "limitations", "conclusion", "references",
-];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionKind {
+  Front,
+  Abstract,
+  Intro,
+  Method,
+  Experiment,
+  Discussion,
+  Appendix,
+  References,
+}
 
 /// 与阅读台批注同一坐标系：相对页面宽高的 0–1 矩形。
 #[derive(Clone, Serialize, Deserialize)]
@@ -149,6 +143,7 @@ pub struct DeepRead {
   pub error: Option<String>,
   pub validation: Vec<String>,
   pub model: Option<String>,
+  pub read: bool,
   pub created_at: String,
   pub updated_at: String,
 }
@@ -162,6 +157,7 @@ pub struct DeepReadDetail {
   pub stages_done: Vec<String>,
   pub figures: Vec<FigureItem>,
   pub paragraphs: Vec<ParagraphLocation>,
+  pub asking: bool,
 }
 
 struct RunControl {
@@ -170,6 +166,33 @@ struct RunControl {
 }
 
 /// 精读任务串行执行：批量选多篇时逐篇生成，避免同时打满调研 LLM 的并发与限流。
+fn asking_ids() -> &'static std::sync::Mutex<HashSet<String>> {
+  static IDS: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+  IDS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+struct Asking(String);
+
+impl Asking {
+  fn enter(id: &str) -> Result<Self> {
+    let mut ids = asking_ids().lock().unwrap_or_else(|error| error.into_inner());
+    if !ids.insert(id.to_string()) {
+      return Err("这一篇正在回答，请稍候".into());
+    }
+    Ok(Self(id.to_string()))
+  }
+}
+
+impl Drop for Asking {
+  fn drop(&mut self) {
+    asking_ids().lock().unwrap_or_else(|error| error.into_inner()).remove(&self.0);
+  }
+}
+
+fn is_asking(id: &str) -> bool {
+  asking_ids().lock().unwrap_or_else(|error| error.into_inner()).contains(id)
+}
+
 fn control() -> &'static RunControl {
   static CONTROL: OnceLock<RunControl> = OnceLock::new();
   CONTROL.get_or_init(|| RunControl { tokens: Mutex::new(HashMap::new()), gate: Semaphore::new(1) })
@@ -201,9 +224,23 @@ fn row_task(library_dir: &Path, r: sqlx::sqlite::SqliteRow) -> Result<DeepRead> 
     error: r.get("error"),
     validation: serde_json::from_str(&r.get::<String, _>("validation_json")).map_err(err)?,
     model: r.get("model"),
+    read: r.get::<i64, _>("report_read") != 0,
     created_at: r.get("created_at"),
     updated_at: r.get("updated_at"),
   })
+}
+
+async fn set_report_read(pool: &SqlitePool, library_dir: &Path, id: &str, read: bool) -> Result<DeepRead> {
+  let updated = sqlx::query("UPDATE deep_reads SET report_read=? WHERE id=?")
+    .bind(i64::from(read))
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(err)?;
+  if updated.rows_affected() == 0 {
+    return Err("精读任务不存在".into());
+  }
+  load_task(pool, library_dir, id).await
 }
 
 async fn load_task(pool: &SqlitePool, library_dir: &Path, id: &str) -> Result<DeepRead> {
@@ -331,14 +368,7 @@ fn keyword_score(text: &str, keywords: &[&str]) -> usize {
   keywords.iter().filter(|keyword| lowered.contains(&keyword.to_lowercase())).count()
 }
 
-/// 参考项目的正文预算：`max_input_chars` 的 55% 减去每张图表 700 字符（最多 24k），夹在 24k–48k 字符之间。
-pub(crate) fn estimate_char_budget(max_input_chars: usize, figure_count: usize) -> usize {
-  let figure_penalty = (figure_count * 700).min(24_000);
-  let budget = ((max_input_chars as f64 * 0.55) as usize).saturating_sub(figure_penalty);
-  max_input_chars.min(24_000usize.max(48_000usize.min(budget)))
-}
-
-/// 按阶段关键词相关度分配预算，再按阅读顺序还原；相邻段常含无关键词的公式或定义，预算允许时补入。
+/// 追问按问题关键词选段，并受字符预算限制。
 pub(crate) fn build_stage_text_pack(
   pages: &[SectionPage],
   stage_keywords: &[&str],
@@ -394,12 +424,209 @@ pub(crate) fn build_stage_text_pack(
   chosen.iter().map(|c| c.block()).collect::<Vec<_>>().join("\n\n")
 }
 
-fn looks_like_heading(text: &str) -> bool {
-  let compact = text.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim_start().to_lowercase();
-  if compact.chars().count() > 80 {
+fn strip_section_index(text: &str) -> &str {
+  let chars: Vec<(usize, char)> = text.char_indices().collect();
+  if chars.is_empty() {
+    return text;
+  }
+  let mut index = 0usize;
+  if chars[0].1.is_ascii_digit() {
+    while index < chars.len() && chars[index].1.is_ascii_digit() {
+      index += 1;
+    }
+    while index < chars.len() && chars[index].1 == '.' {
+      let mark = index;
+      index += 1;
+      let after_dot = index;
+      while index < chars.len() && chars[index].1.is_ascii_digit() {
+        index += 1;
+      }
+      if index == after_dot {
+        index = mark;
+        break;
+      }
+    }
+  } else if chars.len() > 1 && chars[0].1.is_ascii_alphabetic() && (chars[1].1 == '.' || chars[1].1 == ')') {
+    index = 2;
+  } else {
+    return text;
+  }
+  while index < chars.len() && chars[index].1.is_whitespace() {
+    index += 1;
+  }
+  if index == 0 || index >= chars.len() {
+    return text;
+  }
+  &text[chars[index].0..]
+}
+
+fn short_heading_names_method(heading: &str) -> bool {
+  let words: Vec<&str> = heading.split_whitespace().collect();
+  if !(1..=6).contains(&words.len()) {
     return false;
   }
-  SECTION_PATTERNS.iter().any(|pattern| compact.starts_with(pattern))
+  words.iter().any(|word| matches!(word.trim_matches(|c: char| !c.is_ascii_alphanumeric()), "method" | "methods" | "approach" | "approaches" | "framework" | "frameworks" | "algorithm" | "algorithms" | "architecture"))
+}
+
+fn appendix_kind(heading: &str) -> SectionKind {
+  if heading.contains("prompt") || heading.contains("template") || heading.contains("algorithm") || heading.contains("implementation") || heading.contains("architecture") || heading.contains("mechanism") {
+    SectionKind::Method
+  } else if heading.contains("experiment") || heading.contains("result") || heading.contains("ablation") || heading.contains("evaluation") || heading.contains("dataset") || heading.contains("qualitative") {
+    SectionKind::Experiment
+  } else {
+    SectionKind::Appendix
+  }
+}
+
+fn top_level_numbered(text: &str) -> bool {
+  let trimmed = text.trim();
+  let bytes = trimmed.as_bytes();
+  if bytes.first().is_none_or(|c| !c.is_ascii_digit()) {
+    return false;
+  }
+  let mut index = 0usize;
+  while index < bytes.len() && bytes[index].is_ascii_digit() {
+    index += 1;
+  }
+  if index < bytes.len() && bytes[index] == b'.' {
+    let next = index + 1;
+    if next < bytes.len() && bytes[next].is_ascii_digit() {
+      return false;
+    }
+  }
+  let body = strip_section_index(trimmed);
+  let words = body.split_whitespace().count();
+  (1..=14).contains(&words) && body.chars().count() <= 90 && !body.ends_with('.')
+}
+
+fn heading_prefix(text: &str) -> &str {
+  let trimmed = text.trim();
+  let mut end = 0usize;
+  let mut words = 0usize;
+  for (index, ch) in trimmed.char_indices() {
+    if ch.is_whitespace() {
+      words += 1;
+      if words >= 12 {
+        end = index;
+        break;
+      }
+    }
+    end = index + ch.len_utf8();
+    if trimmed[..end].chars().count() >= 80 {
+      break;
+    }
+  }
+  trimmed[..end].trim()
+}
+
+fn heading_kind(text: &str) -> Option<SectionKind> {
+  classify_heading(text).or_else(|| classify_heading(heading_prefix(text)))
+}
+
+fn classify_heading(text: &str) -> Option<SectionKind> {
+  let body = strip_section_index(text.trim());
+  let count = body.chars().count();
+  if !(3..=90).contains(&count) {
+    return None;
+  }
+  let heading = body.to_lowercase();
+  if heading.starts_with("reference") || heading.starts_with("bibliography") {
+    return Some(SectionKind::References);
+  }
+  if heading.starts_with("appendix") || heading.starts_with("supplementary") || heading.starts_with("supplemental") {
+    return Some(appendix_kind(&heading));
+  }
+  if heading.starts_with("abstract") {
+    return Some(SectionKind::Abstract);
+  }
+  if heading.starts_with("introduction") || heading.starts_with("related") || heading.starts_with("background") {
+    return Some(SectionKind::Intro);
+  }
+  if heading.starts_with("method") || heading.starts_with("approach") || heading.starts_with("model") || heading.starts_with("algorithm") || heading.starts_with("architecture") || heading.starts_with("implementation") || heading.starts_with("prompt") || short_heading_names_method(&heading) {
+    return Some(SectionKind::Method);
+  }
+  if heading.starts_with("experiment") || heading.starts_with("result") || heading.starts_with("evaluation") || heading.starts_with("ablation") || heading.starts_with("analysis") {
+    return Some(SectionKind::Experiment);
+  }
+  if heading.starts_with("discussion") || heading.starts_with("limitation") || heading.starts_with("conclusion") || heading.starts_with("future") {
+    return Some(SectionKind::Discussion);
+  }
+  if heading.starts_with("additional") && (heading.contains("experiment") || heading.contains("result") || heading.contains("ablation")) {
+    return Some(SectionKind::Experiment);
+  }
+  if top_level_numbered(text) {
+    return Some(SectionKind::Method);
+  }
+  None
+}
+
+fn looks_like_heading(text: &str) -> bool {
+  heading_kind(text).is_some()
+}
+
+fn section_spans(all: &[Candidate<'_>]) -> Vec<(SectionKind, std::ops::Range<usize>)> {
+  let mut spans = Vec::new();
+  let mut start = 0usize;
+  let mut kind = SectionKind::Front;
+  for (index, item) in all.iter().enumerate() {
+    let Some(next) = heading_kind(item.text) else { continue };
+    if index > start {
+      spans.push((kind, start..index));
+    }
+    kind = next;
+    start = index;
+  }
+  spans.push((kind, start..all.len()));
+  spans
+}
+
+fn stage_includes(stage: &str, kind: SectionKind) -> bool {
+  match stage {
+    "what" => matches!(kind, SectionKind::Front | SectionKind::Abstract),
+    "why" => matches!(kind, SectionKind::Front | SectionKind::Abstract | SectionKind::Intro),
+    "how" => matches!(kind, SectionKind::Abstract | SectionKind::Method | SectionKind::Appendix),
+    "experiment" => matches!(kind, SectionKind::Abstract | SectionKind::Experiment | SectionKind::Appendix),
+    "question" => matches!(kind, SectionKind::Abstract | SectionKind::Discussion),
+    _ => kind != SectionKind::References,
+  }
+}
+
+/// 按章节整段送入对应写作阶段。没有章节标题时送入全文。参考文献不送入。
+pub(crate) fn stage_evidence_pack(pages: &[SectionPage], stage_key: &str) -> String {
+  let all = candidates(pages);
+  if all.is_empty() {
+    return String::new();
+  }
+  let spans = section_spans(&all);
+  let unstructured = spans.iter().all(|(kind, _)| *kind == SectionKind::Front);
+  let chosen = if unstructured {
+    all.iter().collect::<Vec<_>>()
+  } else {
+    spans
+      .iter()
+      .filter(|(kind, _)| stage_includes(stage_key, *kind))
+      .flat_map(|(_, range)| range.clone().map(|index| &all[index]))
+      .collect::<Vec<_>>()
+  };
+  chosen.iter().map(|item| item.block()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// 选图计划用的正文。有章节时去掉参考文献，其余整段保留。
+pub(crate) fn paper_for_plan(pages: &[SectionPage]) -> String {
+  let all = candidates(pages);
+  let full = all.iter().map(Candidate::block).collect::<Vec<_>>().join("\n\n");
+  let spans = section_spans(&all);
+  if spans.iter().all(|(kind, _)| *kind == SectionKind::Front) {
+    return full;
+  }
+  let kept = spans
+    .iter()
+    .filter(|(kind, _)| *kind != SectionKind::References)
+    .flat_map(|(_, range)| range.clone().map(|index| &all[index]))
+    .map(Candidate::block)
+    .collect::<Vec<_>>()
+    .join("\n\n");
+  if kept.is_empty() { full } else { kept }
 }
 
 pub(crate) fn section_candidates(pages: &[SectionPage]) -> String {
@@ -428,14 +655,9 @@ pub(crate) fn stage_messages(
   previous: &[(&str, String)],
   visual: &VisualContext,
 ) -> Result<(String, String)> {
-  let evidence_pack = build_stage_text_pack(
-    pages,
-    stage.keywords,
-    stage.always_keywords,
-    estimate_char_budget(MAX_INPUT_CHARS, visual.manifest.len()),
-  );
+  let evidence_pack = stage_evidence_pack(pages, stage.key);
   let prior = previous.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n\n");
-  let system = "你是一名严谨的论文精读助手。只输出最终 Markdown，不输出思考过程。报告语言：简体中文。保留 What/Why/How/Experiment/Question 叙述路线。图表必须自然融入对应正文段落，不要单开图表精读章节。".to_string();
+  let system = "你是一名严谨的论文精读助手。只输出最终 Markdown，不输出思考过程。报告语言：简体中文。专业英文术语和短语保留原文，首次出现时紧接括号给出简短中文解释，例如 full-context extension(全上下文扩展)。括号中的中文按该词在本文语境中的含义选择。保留 What/Why/How/Experiment/Question 叙述路线。图表必须自然融入对应正文段落，不要单开图表精读章节。".to_string();
   let user = format!(
     "请为论文精读报告生成一个局部阶段。
 
@@ -455,6 +677,7 @@ PDF 文件名：{source_name}
 - 抽取遗漏或图像不可读时明确证据限制；不能自行截图或裁剪，不能编造数值。
 - 独立评价需标注“我的判断”或 `(Inference from ...)`，不可冒充作者结论。
 - 重要判断必须带 evidence marker，例如 `(Evidence: Page 3, P0042)` 或 `(Evidence: Page 3, Fig. 2)`。
+- 专业英文术语、方法名和理论短语保留英文原文，首次出现时紧接括号写简短中文解释，中间无空格，例如 `agentic iterative reasoning(智能体迭代推理)`。括号内只写译名或很短的含义。中文按该术语在本段和本文中的学术含义选择：先看它修饰的对象、所在句子和论文在讨论的问题，再决定译法。同一英文在不同论文中可以有不同译法，不用脱离上下文的词典义。同一术语后文只保留英文。不要译成中文后删掉英文。人名、证据标记、图号、公式符号和 BLEU、F1 这类通用缩写不加这种括号。
 - 如果使用图片，必须引用 Figure And Table Manifest 中的 `image` 路径，例如 `![Figure 2](figures/paper-Figure2-1.png)`。
 - 不要编造没有证据的作者、年份、实验结果或公式。
 
@@ -486,7 +709,7 @@ PDF 文件名：{source_name}
     description = stage.description,
     heading = stage.heading,
     candidates = section_candidates(pages),
-    analysis = serde_json::to_string_pretty(&visual.analysis).map_err(err)?,
+    analysis = serde_json::to_string_pretty(&visuals::prompt_analysis(&visual.analysis)).map_err(err)?,
     plan = serde_json::to_string_pretty(&visual.plan).map_err(err)?,
     manifest = serde_json::to_string_pretty(&visual.manifest).map_err(err)?,
   );
@@ -817,6 +1040,7 @@ pub async fn deepread_get(state: State<'_, AppState>, id: String) -> Result<Deep
       .collect(),
     task,
     messages,
+    asking: is_asking(&id),
   })
 }
 
@@ -980,6 +1204,31 @@ fn skill_tools() -> [crate::research_tools::ToolSpec; 2] {
   ]
 }
 
+fn set_partial(slot: &std::sync::Mutex<String>, text: &str) {
+  *slot.lock().unwrap_or_else(|error| error.into_inner()) = text.to_string();
+}
+
+fn read_partial(slot: &std::sync::Mutex<String>) -> String {
+  slot.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
+
+fn write_turn_answer(messages: &mut Vec<PaperExplainMessage>, text: &str, skills: Vec<String>, created_at: &str) {
+  if let Some(last) = messages.last_mut() {
+    if last.role == "assistant" {
+      last.content = text.to_string();
+      last.skills = skills;
+      return;
+    }
+  }
+  messages.push(PaperExplainMessage {
+    role: "assistant".into(),
+    content: text.to_string(),
+    cites: None,
+    skills,
+    created_at: created_at.to_string(),
+  });
+}
+
 /// 追问的工具循环：模型按 skill 描述决定是否读取 skill；返回回答与本轮读取过的 skill。
 async fn ask_with_skills(
   settings: &ResearchLlmSettings,
@@ -987,6 +1236,7 @@ async fn ask_with_skills(
   system: &str,
   user: String,
   skills: &[(String, String)],
+  partial: Arc<std::sync::Mutex<String>>,
 ) -> Result<(String, Vec<String>)> {
   let catalog: String = skills.iter().map(|(dir, description)| format!("- {dir}：{description}\n")).collect();
   let system = format!(
@@ -999,11 +1249,17 @@ async fn ask_with_skills(
   ];
   let mut used: Vec<String> = Vec::new();
   for _ in 0..ASK_SKILL_MAX_ROUNDS {
-    let response = crate::research_llm::research_llm_with_tools(settings, &messages, &tools, Some(ASK_MAX_TOKENS), ASK_TIMEOUT_SECS).await?;
+    set_partial(&partial, "");
+    let slot = partial.clone();
+    let response = crate::research_llm::research_llm_stream_turn(settings, &messages, &tools, Some(ASK_MAX_TOKENS), ASK_TIMEOUT_SECS, move |text| {
+      set_partial(&slot, text);
+    })
+    .await?;
     if response.tool_calls.is_empty() {
       let answer = response.content.filter(|c| !c.trim().is_empty()).ok_or("模型未返回回答")?;
       return Ok((answer, used));
     }
+    set_partial(&partial, "");
     messages.push(crate::research_subagent::subagent_assistant_message(&response.tool_calls, response.content.as_deref()));
     for call in response.tool_calls {
       let skill = call.arguments.get("skill").and_then(|v| v.as_str()).unwrap_or_default();
@@ -1070,30 +1326,71 @@ pub async fn deepread_ask(state: State<'_, AppState>, id: String, question: Stri
     transcript,
     question
   );
-  let (answer, used_skills) = if skills.is_empty() {
-    let answer = crate::research_llm::research_llm_completion(
-      &settings,
-      system,
-      serde_json::Value::String(user),
-      Some(ASK_MAX_TOKENS),
-      ASK_TIMEOUT_SECS,
-    )
-    .await?;
-    (answer, Vec::new())
-  } else {
-    ask_with_skills(&settings, &state.library_dir, system, user, &skills).await?
-  };
+  let _asking = Asking::enter(&id)?;
   let now = Utc::now().to_rfc3339();
   messages.push(PaperExplainMessage { role: "user".into(), content: question, cites: None, skills: Vec::new(), created_at: now.clone() });
-  messages.push(PaperExplainMessage { role: "assistant".into(), content: answer.trim().to_string(), cites: None, skills: used_skills, created_at: now });
-  let pool = state.pool.read().await;
-  save_messages(&pool, &id, &messages).await?;
-  drop(pool);
+  {
+    let pool = state.pool.read().await;
+    save_messages(&pool, &id, &messages).await?;
+  }
+  let partial = Arc::new(std::sync::Mutex::new(String::new()));
+  let partial_for_model = partial.clone();
+  let library_dir = state.library_dir.clone();
+  let call = async {
+    if skills.is_empty() {
+      let slot = partial_for_model.clone();
+      let response = crate::research_llm::research_llm_stream_turn(
+        &settings,
+        &[
+          serde_json::json!({ "role": "system", "content": system }),
+          serde_json::json!({ "role": "user", "content": user }),
+        ],
+        &[],
+        Some(ASK_MAX_TOKENS),
+        ASK_TIMEOUT_SECS,
+        move |text| set_partial(&slot, text),
+      )
+      .await?;
+      let answer = response.content.filter(|text| !text.trim().is_empty()).ok_or("模型未返回回答")?;
+      Ok((answer, Vec::new()))
+    } else {
+      ask_with_skills(&settings, &library_dir, system, user, &skills, partial_for_model).await
+    }
+  };
+  tokio::pin!(call);
+  let mut saved = String::new();
+  let outcome = loop {
+    tokio::select! {
+      result = &mut call => break result,
+      _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {
+        let text = read_partial(&partial);
+        if text.is_empty() || text == saved {
+          continue;
+        }
+        saved = text.clone();
+        write_turn_answer(&mut messages, &text, Vec::new(), &now);
+        let pool = state.pool.read().await;
+        save_messages(&pool, &id, &messages).await?;
+      }
+    }
+  };
+  match outcome {
+    Ok((answer, used_skills)) => write_turn_answer(&mut messages, answer.trim(), used_skills, &now),
+    Err(error) => write_turn_answer(&mut messages, &error, Vec::new(), &now),
+  }
+  {
+    let pool = state.pool.read().await;
+    save_messages(&pool, &id, &messages).await?;
+  }
+  drop(_asking);
   deepread_get(state, id).await
 }
 
 #[tauri::command]
 pub async fn deepread_delete_turn(state: State<'_, AppState>, id: String, message_index: usize) -> Result<DeepReadDetail> {
+  if is_asking(&id) {
+    return Err("这一篇正在回答，请等回答结束再删除".into());
+  }
   {
     let pool = state.pool.read().await;
     let mut messages = load_messages(&pool, &id).await?;
@@ -1117,6 +1414,12 @@ pub async fn deepread_link_paper(state: State<'_, AppState>, id: String, paper_i
 }
 
 #[tauri::command]
+pub async fn deepread_set_read(state: State<'_, AppState>, id: String, read: bool) -> Result<DeepRead> {
+  let pool = state.pool.read().await;
+  set_report_read(&pool, &state.library_dir, &id, read).await
+}
+
+#[tauri::command]
 pub async fn deepread_open_workspace(state: State<'_, AppState>, id: String) -> Result<()> {
   open::that(workspace_dir(&state.library_dir, &id)).map_err(err)
 }
@@ -1125,6 +1428,9 @@ pub async fn deepread_open_workspace(state: State<'_, AppState>, id: String) -> 
 pub async fn deepread_delete(state: State<'_, AppState>, id: String) -> Result<()> {
   if control().tokens.lock().await.contains_key(&id) {
     return Err("精读进行中，请先停止".into());
+  }
+  if is_asking(&id) {
+    return Err("这一篇正在回答，请等回答结束再删除".into());
   }
   let pool = state.pool.read().await;
   delete_task(&pool, &state.library_dir, &id).await
@@ -1194,6 +1500,25 @@ mod tests {
     });
   }
 
+  #[test]
+  fn report_read_mark_defaults_unread_and_can_be_set() {
+    tauri::async_runtime::block_on(async {
+      let root = std::env::temp_dir().join(format!("pn-read-{}", Uuid::new_v4()));
+      let id = Uuid::new_v4().to_string();
+      let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+      for statement in include_str!("schema.sql").split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+      }
+      sqlx::query("INSERT INTO deep_reads(id,source_kind,title,source_name,status,created_at,updated_at) VALUES(?,'external','T','t.pdf','completed','t','t')")
+        .bind(&id).execute(&pool).await.unwrap();
+      assert!(!load_task(&pool, &root, &id).await.unwrap().read);
+      assert!(set_report_read(&pool, &root, &id, true).await.unwrap().read);
+      let updated_at: String = sqlx::query_scalar("SELECT updated_at FROM deep_reads WHERE id=?").bind(&id).fetch_one(&pool).await.unwrap();
+      assert_eq!(updated_at, "t");
+      assert!(!set_report_read(&pool, &root, &id, false).await.unwrap().read);
+    });
+  }
+
   fn pages(texts: &[(i64, &[&str])]) -> Vec<SectionPage> {
     number_paragraphs(
       texts
@@ -1226,14 +1551,6 @@ mod tests {
   }
 
   #[test]
-  fn budget_matches_reference_figure_penalty() {
-    assert_eq!(estimate_char_budget(120_000, 0), 48_000);
-    assert_eq!(estimate_char_budget(120_000, 40), 42_000);
-    assert_eq!(estimate_char_budget(30_000, 0), 24_000);
-    assert_eq!(estimate_char_budget(10_000, 5), 10_000);
-  }
-
-  #[test]
   fn pack_keeps_everything_when_it_fits() {
     let p = pages(&[(1, &["Abstract: we study X.", "Intro."])]);
     let pack = build_stage_text_pack(&p, &["method"], &["abstract"], 10_000);
@@ -1260,6 +1577,83 @@ mod tests {
     assert!(abstract_at < loss_at, "reading order restored");
     assert!(pack.contains("P0012") || pack.contains("P0010"), "neighbor paragraph added");
     assert!(!pack.contains("P0005"));
+  }
+
+  #[test]
+  fn stage_pack_keeps_later_experiments_and_appendix_prompts() {
+    let filler = "z".repeat(800);
+    let intro = format!("intro body {filler}");
+    let method = format!("memory update writes segments {filler}");
+    let main = format!("main result on the benchmark {filler}");
+    let extra = format!("efficiency comparison without keyword hits {filler}");
+    let prompt = format!("You are a memory manager. Output JSON. {filler}");
+    let reference = format!("[1] Someone {filler}");
+    let texts = [
+      "Abstract: we study agents.",
+      "1 Introduction",
+      intro.as_str(),
+      "3 Method",
+      method.as_str(),
+      "4 Experiments",
+      main.as_str(),
+      "5 Additional Results",
+      extra.as_str(),
+      "Appendix A. Prompt Templates",
+      prompt.as_str(),
+      "References",
+      reference.as_str(),
+    ];
+    let paper = pages(&[(1, &texts[..6]), (20, &texts[6..9]), (36, &texts[9..])]);
+    let how_pack = stage_evidence_pack(&paper, "how");
+    let experiment_pack = stage_evidence_pack(&paper, "experiment");
+    assert!(how_pack.contains("memory update writes segments"));
+    assert!(how_pack.contains("You are a memory manager"));
+    assert!(!how_pack.contains("efficiency comparison"));
+    assert!(!how_pack.contains("[1] Someone"));
+    assert!(experiment_pack.contains("main result on the benchmark"));
+    assert!(experiment_pack.contains("efficiency comparison without keyword hits"));
+    assert!(!experiment_pack.contains("You are a memory manager"));
+    assert!(!experiment_pack.contains("[1] Someone"));
+    assert!(section_candidates(&paper).contains("Appendix A. Prompt Templates"));
+  }
+
+  #[test]
+  fn how_pack_includes_numbered_section_without_method_in_the_title() {
+    let paper = pages(&[(
+      3,
+      &[
+        "Abstract: agents need memory.",
+        "1 Introduction",
+        "Long context is costly.",
+        "3 Hierarchical Memory Graph",
+        "We define the update by $G_t = (N_t, U_t, E_t)$ as written in the paper.",
+        "Algorithm 1 runs the write step before retrieval.",
+      ],
+    )]);
+    let how_pack = stage_evidence_pack(&paper, "how");
+    assert!(how_pack.contains("Hierarchical Memory Graph"));
+    assert!(how_pack.contains("G_t = (N_t, U_t, E_t)"));
+    assert!(how_pack.contains("Algorithm 1"));
+    assert!(!how_pack.contains("Long context is costly"));
+    let merged = pages(&[(3, &["3 Hierarchical Memory Graph We define $G_t$ in the same paragraph and keep the formula."])]);
+    assert!(stage_evidence_pack(&merged, "how").contains("G_t"));
+    let proposed = pages(&[(
+      3,
+      &[
+        "1 Introduction",
+        "Earlier systems keep a flat memory.",
+        "3 The Proposed Method",
+        "HiGRAM maintains a hierarchical graph memory.",
+        "3.1 Hierarchical Memory Organization",
+        "The memory at t is G_t = (V_t, E_t).",
+      ],
+    )]);
+    let how_pack = stage_evidence_pack(&proposed, "how");
+    assert!(how_pack.contains("The Proposed Method"));
+    assert!(how_pack.contains("G_t = (V_t, E_t)"));
+    assert!(how_pack.contains("Hierarchical Memory Organization"));
+    assert!(!how_pack.contains("flat memory"));
+    assert!(stage_evidence_pack(&pages(&[(3, &["The Proposed Method", "The update writes MemoryUnits."])]), "how").contains("MemoryUnits"));
   }
 
   #[test]

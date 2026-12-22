@@ -35,10 +35,26 @@
 }
 .deepread-page .research-history { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .deepread-history-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 14px; color: var(--muted); font-size: 11px; }
+.deepread-task-filter { position: relative; z-index: 3; display: grid; gap: 6px; flex: 0 0 auto; padding: 0 4px 12px; }
+.deepread-task-filter input,
+.deepread-task-filter .filter-menu-trigger,
+.deepread-task-filter .filter-menu-panel { background: var(--panel); color: inherit; border-color: var(--line); }
+.deepread-task-filter .filter-menu-panel { box-shadow: 0 10px 28px color-mix(in srgb, #000 16%, transparent); }
+.deepread-task-filter .filter-menu-panel button { color: inherit; }
+.deepread-task-filter .filter-menu-panel button:hover { background: var(--soft); }
+.deepread-task-filter .filter-menu-panel button.active { background: var(--accent-soft); color: var(--accent); }
+.deepread-task-filter input, .deepread-task-filter .filter-menu-trigger { width: 100%; min-height: 32px; font-size: 12px; }
+.deepread-task-filter .filter-menu { width: 100%; }
+.deepread-task-filter .filter-menu-trigger span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .deepread-page .research-history h3 { margin: 0; color: inherit; font-size: 12px; }
-.deepread-page .research-session-list { overflow: auto; min-height: 0; padding: 2px; align-content: start; }
+.deepread-page .research-session-list { position: relative; z-index: 0; overflow: auto; min-height: 0; padding: 2px; align-content: start; }
 .deepread-page .research-session-list > li { position: relative; min-width: 0; }
 .deepread-page .research-session-item { min-width: 0; padding: 13px 12px; gap: 8px; border-color: transparent; background: transparent; }
+.deepread-page .research-session-item.has-read-mark { padding-right: 56px; }
+.deepread-read-mark { border: 1px solid var(--line); border-radius: 3px; background: var(--panel); padding: 1px 6px; font-size: 11px; font-weight: 650; line-height: 18px; color: #a15c32; }
+.deepread-read-mark.is-read { color: #3d8b62; }
+.deepread-page .research-session-list .deepread-read-mark { position: absolute; top: 10px; right: 8px; z-index: 1; }
+.deepread-document-meta .deepread-read-mark { position: static; }
 .deepread-page .research-session-item.active { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); box-shadow: inset 3px 0 var(--accent); }
 .deepread-page .research-session-item-top { flex-direction: column; gap: 8px; padding-right: 14px; }
 .deepread-page .research-session-item strong { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.6; font-size: 12px; }
@@ -134,7 +150,10 @@
 .deepread-report .research-report-document .markdown-body { max-width: none; font-size: 16px; line-height: 1.85; overflow-wrap: anywhere; }
 .deepread-report .markdown-body h1 { font-size: 22px; line-height: 1.5; letter-spacing: -.025em; margin-bottom: 28px; }
 .deepread-report .markdown-body h2 { margin: 28px 0 14px; font-size: 18px; line-height: 1.5; }
-.deepread-report .markdown-body h3 { font-size: 14px; margin: 20px 0 10px; }
+.deepread-report .markdown-body h3 { display: block; font-size: 14px; font-weight: 650; line-height: 1.5; margin: 20px 0 10px; text-align: start; }
+.deepread-figure-lightbox { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 28px; background: #000c; }
+.deepread-figure-lightbox img { max-width: min(96vw, 1600px); max-height: 92vh; width: auto; height: auto; background: #fff; object-fit: contain; filter: none; box-shadow: 0 12px 40px #0008; }
+.deepread-figure-lightbox p { margin: 0; color: #fff; font-size: 14px; }
 .deepread-md table { display: block; max-width: 100%; overflow-x: auto; }
 .deepread-md pre { max-width: 100%; }
 .deepread-md a { overflow-wrap: anywhere; }

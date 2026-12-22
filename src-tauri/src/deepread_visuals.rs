@@ -21,7 +21,7 @@ const VISUAL_TIMEOUT_SECS: u64 = 180;
 const PLAN_MAX_TOKENS: u32 = 6_000;
 const PLAN_TIMEOUT_SECS: u64 = 300;
 const CONTEXT_CHARS: usize = 24_000;
-const PLAN_PAPER_CHARS: usize = 36_000;
+const PLAN_BATCH: usize = 8;
 
 const PLAN_INSTRUCTIONS: &str = r#"根据已完成的全部实图预读，先形成全局选图与贡献证据覆盖计划，暂时不要写正文。
 How：技术路线、整体架构、关键模块、训练/推理流程及机制示意图，去重后应尽量全部展示讲解。
@@ -208,17 +208,67 @@ pub(crate) fn nearby_context(item: &FigureItem, pages: &[SectionPage]) -> String
 
 pub(crate) fn parse_json_object(content: &str) -> Result<Value> {
   let trimmed = content.trim();
-  let body = if trimmed.starts_with("```") {
+  let fenced = if trimmed.starts_with("```") {
     let inner = trimmed.trim_start_matches("```").trim_end_matches("```");
-    inner.strip_prefix("json").unwrap_or(inner).trim()
+    inner.strip_prefix("json").unwrap_or(inner).trim().to_string()
   } else {
-    trimmed
+    trimmed.to_string()
   };
-  let value: Value = serde_json::from_str(body).map_err(|_| "模型没有返回合法 JSON".to_string())?;
-  if !value.is_object() {
-    return Err("模型应返回 JSON 对象".into());
+  if let Some(value) = json_object_value(&fenced) {
+    return Ok(value);
   }
-  Ok(value)
+  json_object_value(trimmed).ok_or_else(|| "模型没有返回合法 JSON".to_string())
+}
+
+fn json_object_value(content: &str) -> Option<Value> {
+  if let Ok(parsed) = serde_json::from_str::<Value>(content.trim()) {
+    if parsed.is_object() {
+      return Some(parsed);
+    }
+  }
+  balanced_json_object(content)
+}
+
+fn balanced_json_object(content: &str) -> Option<Value> {
+  let chars: Vec<char> = content.chars().collect();
+  let mut start = 0usize;
+  let mut depth = 0i32;
+  let mut in_string = false;
+  let mut escape = false;
+  for (index, ch) in chars.iter().enumerate() {
+    if in_string {
+      if escape {
+        escape = false;
+      } else if *ch == '\\' {
+        escape = true;
+      } else if *ch == '"' {
+        in_string = false;
+      }
+      continue;
+    }
+    match ch {
+      '"' => in_string = true,
+      '{' => {
+        if depth == 0 {
+          start = index;
+        }
+        depth += 1;
+      }
+      '}' if depth > 0 => {
+        depth -= 1;
+        if depth == 0 {
+          let text: String = chars[start..=index].iter().collect();
+          if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if value.is_object() {
+              return Some(value);
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  None
 }
 
 pub(crate) fn analysis_problem(analysis: &Value) -> Option<&'static str> {
@@ -449,38 +499,173 @@ pub(crate) fn plan_problems(plan: &Value, analysis: &Value) -> Vec<String> {
 }
 
 pub(crate) fn paper_text(pages: &[SectionPage]) -> String {
-  let text = pages
-    .iter()
-    .flat_map(|page| page.paragraphs.iter().map(move |p| format!("[Page {}, {}] {}", page.page, p.id, p.text)))
-    .collect::<Vec<_>>()
-    .join("\n\n");
-  text.chars().take(PLAN_PAPER_CHARS).collect()
+  crate::deepread::paper_for_plan(pages)
 }
 
-/// 全局选图计划；校验不通过时带问题列表修正一次，仍不通过则失败。
-pub(crate) async fn build_plan(settings: &ResearchLlmSettings, workspace: &Path, analysis: &Value, pages: &[SectionPage]) -> Result<Value> {
-  let mut messages = vec![
-    json!({"role": "system", "content": PLAN_INSTRUCTIONS}),
-    json!({"role": "user", "content": format!(
-      "计划语言：简体中文\n# Paper Text\n{}\n# All Visual Analyses\n{}",
-      paper_text(pages),
-      serde_json::to_string(analysis).map_err(err)?
-    )}),
-  ];
-  let mut plan = Value::Null;
-  for attempt in 0..2 {
-    let response = crate::research_llm::research_llm_with_tools(settings, &messages, &[], Some(PLAN_MAX_TOKENS), PLAN_TIMEOUT_SECS).await?;
-    let answer = response.content.ok_or_else(|| "选图计划响应为空".to_string())?;
-    plan = parse_json_object(&answer).map_err(|error| format!("选图计划：{error}"))?;
-    let problems = plan_problems(&plan, analysis);
-    if problems.is_empty() {
-      break;
+fn clip_chars(text: &str, max: usize) -> String {
+  text.chars().take(max).collect()
+}
+
+/// 写作阶段用的预读摘要。长论文的完整预读含坐标和长图注，不能整份塞进后续请求。
+pub(crate) fn prompt_analysis(analysis: &Value) -> Value {
+  let items = analysis
+    .get("items")
+    .and_then(Value::as_array)
+    .map(|items| items.iter().map(prompt_analysis_item).collect::<Vec<_>>())
+    .unwrap_or_default();
+  json!({
+    "items": items,
+    "unmatched_text_references": analysis.get("unmatched_text_references").cloned().unwrap_or(json!([])),
+    "coverage_note": analysis.get("coverage_note").cloned().unwrap_or(Value::Null),
+  })
+}
+
+fn prompt_analysis_item(item: &Value) -> Value {
+  json!({
+    "id": visual_id(item),
+    "image": str_of(item, "image"),
+    "page": item.get("page").cloned().unwrap_or(Value::Null),
+    "status": str_of(item, "status"),
+    "section": str_of(item, "section"),
+    "selected": item.get("selected").cloned().unwrap_or(json!(false)),
+    "readable": item.get("readable").cloned().unwrap_or(json!(false)),
+    "summary": clip_chars(str_of(item, "summary"), 500),
+    "observation": clip_chars(str_of(item, "observation"), 500),
+    "supports": clip_chars(str_of(item, "supports"), 400),
+    "limitation": clip_chars(str_of(item, "limitation"), 300),
+    "reason": clip_chars(str_of(item, "reason"), 300),
+    "evidence": item.get("evidence").cloned().unwrap_or(json!([])),
+  })
+}
+
+fn plan_item_id(item: &Value) -> String {
+  let id = str_of(item, "id");
+  if id.is_empty() { visual_id(item) } else { id.to_string() }
+}
+
+fn order_like_source(source: &[Value], decisions: Vec<Value>) -> Vec<Value> {
+  let mut by_id: HashMap<String, Value> = HashMap::new();
+  for item in decisions {
+    by_id.insert(plan_item_id(&item), item);
+  }
+  source.iter().filter_map(|item| by_id.remove(&visual_id(item))).collect()
+}
+
+pub(crate) fn merge_plan_items(base: Vec<Value>, updates: &[Value]) -> Vec<Value> {
+  let mut by_id: HashMap<String, Value> = HashMap::new();
+  let mut order = Vec::new();
+  for item in base {
+    let id = plan_item_id(&item);
+    if by_id.insert(id.clone(), item).is_none() {
+      order.push(id);
     }
-    if attempt == 1 {
+  }
+  for item in updates {
+    let id = plan_item_id(item);
+    if !by_id.contains_key(&id) {
+      order.push(id.clone());
+    }
+    by_id.insert(id, item.clone());
+  }
+  order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+}
+
+fn plan_output_failed(error: &str) -> bool {
+  error.contains("合法 JSON") || error.contains("被截断") || error.contains("没有 items") || error.contains("响应为空")
+}
+
+async fn request_plan_object(settings: &ResearchLlmSettings, system: &str, user: &str) -> Result<Value> {
+  let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
+  let response = crate::research_llm::research_llm_with_tools(settings, &messages, &[], Some(PLAN_MAX_TOKENS), PLAN_TIMEOUT_SECS).await?;
+  if response.finish_reason.as_deref() == Some("length") {
+    return Err("选图计划输出被截断".into());
+  }
+  let answer = response.content.filter(|text| !text.trim().is_empty()).ok_or_else(|| "选图计划响应为空".to_string())?;
+  parse_json_object(&answer).map_err(|error| format!("选图计划：{error}"))
+}
+
+async fn decide_batch(settings: &ResearchLlmSettings, catalog: &str, batch: &[Value]) -> Result<Vec<Value>> {
+  let mut pending = vec![batch.to_vec()];
+  let mut decided = Vec::new();
+  while let Some(group) = pending.pop() {
+    let ids = group.iter().map(|item| str_of(item, "id")).collect::<Vec<_>>().join(", ");
+    let user = format!(
+      "计划语言：简体中文\n本批只输出这些 id 的 items，不要输出 claims，不要输出其他 id：{ids}\nduplicate_of 可以指向下方目录里的其他图。\n# Figure Catalog\n{catalog}\n# This Batch\n{}",
+      serde_json::to_string(&group).map_err(err)?
+    );
+    match request_plan_object(settings, PLAN_INSTRUCTIONS, &user).await {
+      Ok(value) => {
+        let wanted: HashSet<&str> = group.iter().map(|item| str_of(item, "id")).collect();
+        let kept = value
+          .get("items")
+          .and_then(Value::as_array)
+          .cloned()
+          .unwrap_or_default()
+          .into_iter()
+          .filter(|item| wanted.contains(str_of(item, "id")))
+          .collect::<Vec<_>>();
+        if kept.is_empty() {
+          if group.len() > 1 {
+            let mid = group.len() / 2;
+            pending.push(group[mid..].to_vec());
+            pending.push(group[..mid].to_vec());
+            continue;
+          }
+          return Err("选图计划本批没有 items".into());
+        }
+        decided.extend(kept);
+      }
+      Err(error) if group.len() > 1 && plan_output_failed(&error) => {
+        let mid = group.len() / 2;
+        pending.push(group[mid..].to_vec());
+        pending.push(group[..mid].to_vec());
+      }
+      Err(error) => return Err(error),
+    }
+  }
+  Ok(decided)
+}
+
+/// 全局选图计划。图表多时按批决定，避免一次输出被截断成非法 JSON。
+pub(crate) async fn build_plan(settings: &ResearchLlmSettings, workspace: &Path, analysis: &Value, pages: &[SectionPage]) -> Result<Value> {
+  let source = analysis.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+  let compact = source.iter().map(prompt_analysis_item).collect::<Vec<_>>();
+  let catalog = compact
+    .iter()
+    .map(|item| format!("- {} | {} | {}", str_of(item, "id"), str_of(item, "section"), str_of(item, "summary")))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let mut decisions = Vec::new();
+  for batch in compact.chunks(PLAN_BATCH) {
+    decisions.extend(decide_batch(settings, &catalog, batch).await?);
+  }
+  let decisions = order_like_source(&source, decisions);
+  let paper = paper_text(pages);
+  let claims_user = format!(
+    "计划语言：简体中文\n只输出 JSON 对象 {{\"claims\":[...]}}，不要重复 items。\n# Paper Text\n{paper}\n# Decisions\n{}",
+    serde_json::to_string(&decisions).map_err(err)?
+  );
+  let claims_value = request_plan_object(settings, PLAN_INSTRUCTIONS, &claims_user).await?;
+  let claims = claims_value.get("claims").cloned().unwrap_or(json!([]));
+  let mut plan = json!({"items": decisions, "claims": claims});
+  let problems = plan_problems(&plan, analysis);
+  if !problems.is_empty() {
+    let repair_user = format!(
+      "计划语言：简体中文\n下面的选图计划需要修正。只输出 JSON {{\"items\":[需要修改或补上的条目],\"claims\":[完整 claims]}}。未出现的 id 保持原决定。\n问题：\n{}\n当前计划：\n{}",
+      problems.join("\n"),
+      serde_json::to_string(&plan).map_err(err)?
+    );
+    if let Ok(fixed) = request_plan_object(settings, PLAN_INSTRUCTIONS, &repair_user).await {
+      let updates = fixed.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+      plan["items"] = Value::Array(merge_plan_items(plan["items"].as_array().cloned().unwrap_or_default(), &updates));
+      if fixed.get("claims").and_then(Value::as_array).is_some_and(|items| !items.is_empty()) {
+        plan["claims"] = fixed["claims"].clone();
+      }
+    }
+    let problems = plan_problems(&plan, analysis);
+    if !problems.is_empty() {
       return Err(format!("选图计划无效：{}", problems.join("；")));
     }
-    messages.push(json!({"role": "assistant", "content": answer}));
-    messages.push(json!({"role": "user", "content": format!("请修正以下计划问题，只输出完整 JSON；不得丢弃独立方法图：\n{}", problems.join("\n"))}));
   }
   write_json(&workspace.join(PLAN_FILE), &plan)?;
   Ok(plan)
@@ -664,8 +849,39 @@ mod tests {
   #[test]
   fn json_object_parsing_strips_fences() {
     assert_eq!(parse_json_object("```json\n{\"a\": 1}\n```").unwrap()["a"], 1);
+    assert_eq!(parse_json_object("说明如下\n{\"items\": []}").unwrap()["items"].as_array().unwrap().len(), 0);
     assert!(parse_json_object("[1]").is_err());
     assert!(parse_json_object("not json").is_err());
+  }
+
+  #[test]
+  fn long_paper_excerpt_keeps_head_and_tail() {
+    let head = format!("HEAD-MARK {}", "m".repeat(20_000));
+    let tail = format!("{} TAIL-MARK", "m".repeat(20_000));
+    let pages = [page(1, &[("P0001", head.as_str())]), page(40, &[("P0002", tail.as_str())])];
+    let text = paper_text(&pages);
+    assert!(text.contains("HEAD-MARK"));
+    assert!(text.contains("TAIL-MARK"));
+    assert!(!text.contains("中间页已省略"));
+  }
+
+  #[test]
+  fn prompt_analysis_drops_geometry_and_plan_items_merge_by_id() {
+    let raw = json!({"items": [{
+      "figType": "Figure", "name": "1", "image": "figures/1.png", "page": 3,
+      "caption": "c".repeat(2000), "regionBoundary": {"x1": 0}, "captionBoundary": {"x1": 0},
+      "summary": "总".repeat(800), "section": "how", "status": "analyzed"
+    }]});
+    let compact = prompt_analysis(&raw);
+    let item = &compact["items"][0];
+    assert_eq!(item["id"], "Figure 1");
+    assert!(item.get("regionBoundary").is_none());
+    assert_eq!(item["summary"].as_str().unwrap().chars().count(), 500);
+    let base = vec![decision("Figure 1", "how", true, "", &["总流程"]), decision("Figure 2", "experiment", false, "", &["结果"])];
+    let merged = merge_plan_items(base, &[decision("Figure 2", "experiment", true, "", &["主结果"])]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0]["id"], "Figure 1");
+    assert_eq!(merged[1]["include"], true);
   }
 
   #[test]

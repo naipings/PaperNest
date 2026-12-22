@@ -226,6 +226,183 @@ async fn research_llm_text_stream(
   })
 }
 
+/// 流式读取一轮对话。有正文增量时调用 `on_content`，参数为截至目前的全文。
+pub async fn research_llm_stream_turn<F>(
+  settings: &ResearchLlmSettings,
+  messages: &[serde_json::Value],
+  tools: &[ToolSpec],
+  max_tokens: Option<u32>,
+  timeout_secs: u64,
+  mut on_content: F,
+) -> Result<LlmToolResponse>
+where
+  F: FnMut(&str),
+{
+  let limit = max_tokens.unwrap_or(settings.max_tokens_per_step);
+  validate_research_settings(settings)?;
+  let key = research_key_entry()?.get_password().map_err(|_| "尚未保存调研 API Key，请先在设置中配置".to_string())?;
+  if key.trim().is_empty() {
+    return Err("尚未保存调研 API Key，请先在设置中配置".into());
+  }
+  let effective_timeout = adaptive_timeout_secs(limit, timeout_secs.max(180));
+  let mut request = serde_json::json!({
+    "model": settings.model,
+    "stream": true,
+    "max_tokens": limit,
+    "messages": messages,
+  });
+  attach_temperature(&mut request, &settings.model, 0.2);
+  if !tools.is_empty() {
+    request["tools"] = serde_json::Value::Array(tools.iter().map(tool_openai_schema).collect());
+    request["tool_choice"] = serde_json::json!("auto");
+  }
+  let endpoint = research_endpoint(&settings.base_url);
+  let response = send_with_retries(&endpoint, &key, &request, effective_timeout, true).await?;
+  let status = response.status();
+  if !status.is_success() {
+    let value: serde_json::Value = response.json().await.map_err(|e| format_reqwest_error(&e))?;
+    return Err(format!(
+      "调研 LLM 请求失败（{}）：{}",
+      status,
+      value.get("error").and_then(|v| v.get("message")).and_then(|v| v.as_str()).unwrap_or("请检查地址、模型和 API Key")
+    ));
+  }
+  let mut acc = SseAccumulator::default();
+  read_sse_into(response, &mut acc, &mut on_content).await?;
+  let mut parsed = acc.finish();
+  if !tools.is_empty() && parsed.tool_calls.is_empty() {
+    if let Some(content) = &parsed.content {
+      parsed.tool_calls = parse_json_react_calls(content);
+    }
+  }
+  if parsed.content.as_ref().is_none_or(|text| text.trim().is_empty()) && parsed.tool_calls.is_empty() {
+    return Err("调研 LLM 流式响应为空".into());
+  }
+  Ok(parsed)
+}
+
+#[derive(Default)]
+struct ToolAcc {
+  id: String,
+  name: String,
+  arguments: String,
+}
+
+#[derive(Default)]
+struct SseAccumulator {
+  content: String,
+  calls: Vec<ToolAcc>,
+  finish_reason: Option<String>,
+}
+
+impl SseAccumulator {
+  fn finish(self) -> LlmToolResponse {
+    let tool_calls = self
+      .calls
+      .into_iter()
+      .filter(|call| !call.name.is_empty())
+      .map(|call| LlmToolCall {
+        id: call.id,
+        name: call.name,
+        arguments: serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({})),
+      })
+      .collect();
+    LlmToolResponse {
+      content: if self.content.trim().is_empty() { None } else { Some(self.content) },
+      tool_calls,
+      finish_reason: self.finish_reason,
+    }
+  }
+}
+
+fn push_sse_payload(acc: &mut SseAccumulator, payload: &str) -> bool {
+  if payload.is_empty() || payload == "[DONE]" {
+    return false;
+  }
+  let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) else {
+    return false;
+  };
+  let mut changed = false;
+  if let Some(delta) = chunk.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
+    if !delta.is_empty() {
+      acc.content.push_str(delta);
+      changed = true;
+    }
+  } else if let Some(message) = chunk.pointer("/choices/0/message/content").and_then(|v| v.as_str()) {
+    if !message.is_empty() && message != acc.content {
+      acc.content = message.to_string();
+      changed = true;
+    }
+  }
+  if let Some(items) = chunk.pointer("/choices/0/delta/tool_calls").and_then(|v| v.as_array()) {
+    for item in items {
+      absorb_tool_call(acc, item);
+    }
+  }
+  if acc.calls.is_empty() {
+    if let Some(items) = chunk.pointer("/choices/0/message/tool_calls").and_then(|v| v.as_array()) {
+      for item in items {
+        absorb_tool_call(acc, item);
+      }
+    }
+  }
+  if let Some(reason) = chunk.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
+    if !reason.is_empty() && reason != "null" {
+      acc.finish_reason = Some(reason.to_string());
+    }
+  }
+  changed
+}
+
+fn absorb_tool_call(acc: &mut SseAccumulator, item: &serde_json::Value) {
+  let index = item.get("index").and_then(|v| v.as_u64()).unwrap_or(acc.calls.len() as u64) as usize;
+  if acc.calls.len() <= index {
+    acc.calls.resize_with(index + 1, ToolAcc::default);
+  }
+  let call = &mut acc.calls[index];
+  if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+    if !id.is_empty() {
+      call.id = id.to_string();
+    }
+  }
+  if let Some(name) = item.pointer("/function/name").and_then(|v| v.as_str()) {
+    call.name.push_str(name);
+  }
+  if let Some(arguments) = item.pointer("/function/arguments").and_then(|v| v.as_str()) {
+    call.arguments.push_str(arguments);
+  }
+}
+
+async fn read_sse_into(mut response: reqwest::Response, acc: &mut SseAccumulator, on_content: &mut impl FnMut(&str)) -> Result<()> {
+  let mut buffer = String::new();
+  while let Some(chunk) = response.chunk().await.map_err(|e| format_reqwest_error(&e))? {
+    buffer.push_str(&String::from_utf8_lossy(&chunk));
+    while let Some(idx) = buffer.find('\n') {
+      let mut line = buffer[..idx].to_string();
+      buffer = buffer[idx + 1..].to_string();
+      if line.ends_with('\r') {
+        line.pop();
+      }
+      take_sse_data(acc, line.trim(), on_content);
+    }
+  }
+  if !buffer.trim().is_empty() {
+    take_sse_data(acc, buffer.trim(), on_content);
+  }
+  Ok(())
+}
+
+fn take_sse_data(acc: &mut SseAccumulator, line: &str, on_content: &mut impl FnMut(&str)) -> bool {
+  if !line.starts_with("data:") {
+    return false;
+  }
+  let changed = push_sse_payload(acc, line.trim_start_matches("data:").trim());
+  if changed {
+    on_content(&acc.content);
+  }
+  changed
+}
+
 async fn send_with_retries(
   endpoint: &str,
   key: &str,
@@ -455,6 +632,31 @@ mod tests {
     let mut request = serde_json::json!({"model": "qwen3.8-flash"});
     attach_temperature(&mut request, "qwen3.8-flash", 0.2);
     assert_eq!(request["temperature"], 0.2);
+  }
+
+  #[test]
+  fn sse_turn_keeps_content_and_split_tool_arguments() {
+    let mut acc = SseAccumulator::default();
+    let mut seen = String::new();
+    let mut on_content = |text: &str| seen = text.to_string();
+    take_sse_data(&mut acc, r#"data: {"choices":[{"delta":{"content":"先看"}}]}"#, &mut on_content);
+    take_sse_data(&mut acc, r#"data: {"choices":[{"delta":{"content":"方法"}}]}"#, &mut on_content);
+    take_sse_data(
+      &mut acc,
+      r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"load_skill","arguments":"{\"ski"}}]}}]}"#,
+      &mut on_content,
+    );
+    take_sse_data(
+      &mut acc,
+      r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ll\":\"demo\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+      &mut on_content,
+    );
+    let parsed = acc.finish();
+    assert_eq!(seen, "先看方法");
+    assert_eq!(parsed.content.as_deref(), Some("先看方法"));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "load_skill");
+    assert_eq!(parsed.tool_calls[0].arguments["skill"], "demo");
   }
 
   #[test]

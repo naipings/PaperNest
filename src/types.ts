@@ -462,6 +462,7 @@ export interface DeepRead {
   error: string | null;
   validation: string[];
   model: string | null;
+  read: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -486,6 +487,7 @@ export interface DeepReadDetail {
   stagesDone: string[];
   figures: DeepReadFigure[];
   paragraphs: DeepReadParagraphLocation[];
+  asking?: boolean;
 }
 
 /** 段落逐行矩形，与批注同为 0–1 归一化页面坐标；V1 任务为空数组。 */

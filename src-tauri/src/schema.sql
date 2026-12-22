@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS deep_reads (
   validation_json TEXT NOT NULL DEFAULT '[]',
   messages_json TEXT NOT NULL DEFAULT '[]',
   model TEXT,
+  report_read INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
