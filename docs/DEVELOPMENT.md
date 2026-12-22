@@ -607,6 +607,8 @@ paper_custom_field_values(paper_id, field_id, value_json, updated_at)
 
 调研与精读共用 `research_llm.rs` 的 SSE 解析器。按字节缓存未结束的行，遇到换行或流结束时解码 UTF-8 并处理回答增量。
 
+Excel 附件由 `researchAttachments.ts` 读取，按工作表顺序提取 CSV 文本。`xlsx` 依赖使用 SheetJS 官方 CDN 的 0.20.3 发布包，安装时需能访问 `cdn.sheetjs.com`。
+
 ```text
 设置启用 + 页内「开始调研」
   → research_create_session（创建工作区 + turns.jsonl 首轮 + 附件存储）
