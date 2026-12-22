@@ -54,6 +54,17 @@ describe("deep-read report figures", () => {
     expect(onFigure).not.toHaveBeenCalled();
   });
 
+  it("reports a failed PDF redraw while keeping the preview", async () => {
+    vi.spyOn(backend, "readPdf").mockResolvedValueOnce(new Uint8Array([137, 80, 78, 71])).mockRejectedValueOnce(new Error("原文件不存在"));
+    Object.assign(URL, { createObjectURL: vi.fn(() => "blob:preview"), revokeObjectURL: vi.fn() });
+    const box = { x1: 0, y1: 0, x2: 100, y2: 100 };
+    const figure = { name: "2", figType: "Figure", page: 1, caption: "", image: "figures/x.png", regionBoundary: box, captionBoundary: box };
+    render(<DeepReadMarkdown taskId="t1" text="![图 2](figures/x.png)" figures={[figure]} pdfPath="source.pdf" />);
+    fireEvent.doubleClick(await screen.findByRole("img", { name: "图 2" }));
+    expect(await screen.findByText("高清图生成失败，显示预览图（原文件不存在）")).toBeInTheDocument();
+    expect(screen.getByRole("dialog").querySelector("img")).toHaveAttribute("src", "blob:preview");
+  });
+
   it("keeps evidence as plain text outside compare mode", () => {
     render(<DeepReadMarkdown text={"结论 (Evidence: Page 1, P0005)"} />);
 

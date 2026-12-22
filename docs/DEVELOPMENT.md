@@ -670,6 +670,7 @@ codex mcp add papernest -- "<path>/papernest-mcp.exe"
              → 流式生成 → stages/<key>.md（已存在则跳过，支持继续生成）
        拼装 report.md → validate_report（五节顺序、证据锚点、公式定界符、TODO、插图来源、计划覆盖）
   → deepread_ask：报告全文 + 按问题关键词选段（40000 字）+ 最近 12 条对话
+       切回未完成的追问时显示对话。当前任务每次读取完成后间隔 800 毫秒再刷新，切换任务时丢弃旧请求的结果。
        有已启用 skill 时走工具循环（load_skill / read_skill_file，最多 8 轮），见 §17
 ```
 

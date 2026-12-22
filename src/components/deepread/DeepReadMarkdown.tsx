@@ -80,6 +80,7 @@ function DeepReadFigureImage({ taskId, src, alt, figure, pdfPath, onClick }: {
     />
     {open && createPortal(
       <div className="deepread-figure-lightbox" role="dialog" aria-label="放大插图" onClick={() => setOpen(false)}>
+        {sharpError && <p role="status">高清图生成失败，显示预览图（{sharpError}）</p>}
         {(sharp || sharpError || !figure || !pdfPath) ? <img src={sharp || url} alt={alt} onClick={event => event.stopPropagation()} /> : <p>正在生成高清图…</p>}
       </div>,
       document.body,

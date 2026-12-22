@@ -2,9 +2,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DeepRead, DeepReadDetail } from "../types";
 
-const { get, list, remove, setRead } = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), setRead: vi.fn() }));
+const { get, list, remove, setRead, ask } = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), remove: vi.fn(), setRead: vi.fn(), ask: vi.fn() }));
 vi.mock("../services/backend", () => ({ isTauri: () => true, backend: {
   deepreadList: list, deepreadGet: get,
+  deepreadAsk: ask,
   deepreadDelete: remove,
   deepreadSetRead: setRead,
   researchGetSettings: async () => ({ enabled: true, apiKeySaved: true }),
@@ -131,6 +132,38 @@ describe("精读任务切换", () => {
     render(<DeepReadView onOpenPaper={() => undefined} />);
     expect(await screen.findByText("这篇方法的输入是什么？")).toBeInTheDocument();
     expect(screen.getByText("正在回答…")).toBeInTheDocument();
+  });
+
+  it("经普通任务返回时再次打开未完成的追问", async () => {
+    list.mockResolvedValue([task("A"), task("B")]);
+    get.mockImplementation(async (id: string) => ({ ...detail(id), asking: id === "A" }));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("正在回答…");
+    fireEvent.click(screen.getByRole("button", { name: /论文 B 已完成/ }));
+    await screen.findByText("报告正文 B");
+    fireEvent.click(screen.getByRole("button", { name: /论文 A 已完成/ }));
+    expect(await screen.findByText("正在回答…")).toBeInTheDocument();
+  });
+
+  it("上一任务回答完成后，当前任务仍能收到最终回答", async () => {
+    let finish!: (value: DeepReadDetail) => void;
+    list.mockResolvedValue([task("A"), task("B")]);
+    ask.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    get.mockImplementation(async (id: string) => ({ ...detail(id), asking: id === "B" }));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("报告正文 A");
+    fireEvent.click(screen.getByText("继续追问"));
+    fireEvent.change(screen.getByLabelText("精读追问"), { target: { value: "问题 A" } });
+    fireEvent.click(screen.getByText("发送"));
+    expect(ask).toHaveBeenCalledWith("A", "问题 A");
+    fireEvent.click(screen.getByRole("button", { name: /论文 B 已完成/ }));
+    await screen.findByText("正在回答…");
+    await act(async () => finish(detail("A")));
+    get.mockResolvedValue({ ...detail("B"), asking: false, messages: [
+      { role: "assistant", content: "回答 B", createdAt: "2026-10-27T01:00:00Z" },
+    ] });
+    expect(await screen.findByText("回答 B", {}, { timeout: 2500 })).toBeInTheDocument();
+    expect(screen.queryByText("正在回答…")).not.toBeInTheDocument();
   });
 
   it("closes the report actions menu with Escape or an outside click", async () => {

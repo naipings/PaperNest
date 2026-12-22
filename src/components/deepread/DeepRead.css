@@ -154,6 +154,7 @@
 .deepread-figure-lightbox { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 28px; background: #000c; }
 .deepread-figure-lightbox img { max-width: min(96vw, 1600px); max-height: 92vh; width: auto; height: auto; background: #fff; object-fit: contain; filter: none; box-shadow: 0 12px 40px #0008; }
 .deepread-figure-lightbox p { margin: 0; color: #fff; font-size: 14px; }
+.deepread-figure-lightbox [role="status"] { position: absolute; bottom: 12px; max-width: 92vw; padding: 6px 12px; background: #000d; overflow-wrap: anywhere; }
 .deepread-md table { display: block; max-width: 100%; overflow-x: auto; }
 .deepread-md pre { max-width: 100%; }
 .deepread-md a { overflow-wrap: anywhere; }

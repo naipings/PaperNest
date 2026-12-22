@@ -56,8 +56,6 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingAskId, setPendingAskId] = useState<string>();
-  const askEpoch = useRef(0);
-  const resumedAsk = useRef<string>();
   const [copied, setCopied] = useState(false);
   const [compareId, setCompareId] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -153,22 +151,24 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
   }, [selectedId, selected?.updatedAt, detailRevision, showError]);
 
   useEffect(() => {
-    if (!selectedId || !detail?.asking || detail.task.id !== selectedId || resumedAsk.current === selectedId) return;
-    resumedAsk.current = selectedId;
-    setTab("chat");
+    if (detail?.asking && detail.task.id === selectedId) setTab("chat");
   }, [detail?.asking, detail?.task.id, selectedId]);
 
   useEffect(() => {
     if (!answering || !selectedId) return;
-    const epoch = askEpoch.current;
-    const id = selectedId;
-    const timer = window.setInterval(() => {
-      void backend.deepreadGet(id).then(next => {
-        if (askEpoch.current !== epoch) return;
-        setDetail(current => !current || current.task.id === id ? next : current);
-      }).catch(showError);
-    }, 800);
-    return () => window.clearInterval(timer);
+    let active = true;
+    const poll = async () => {
+      try {
+        const next = await backend.deepreadGet(selectedId);
+        if (active) setDetail(current => current?.task.id === selectedId && current.asking ? next : current);
+      } catch (error) {
+        if (active) showError(error);
+      } finally {
+        if (active) timer = window.setTimeout(poll, 800);
+      }
+    };
+    let timer = window.setTimeout(poll, 800);
+    return () => { active = false; window.clearTimeout(timer); };
   }, [answering, selectedId, showError]);
 
   const hasActive = tasks.some(isActive);
@@ -302,11 +302,9 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     });
     try {
       const next = await backend.deepreadAsk(id, question);
-      askEpoch.current += 1;
       setDetail(current => current?.task.id === next.task.id ? next : current);
       return true;
     } catch (error) {
-      askEpoch.current += 1;
       showError(error);
       try {
         const next = await backend.deepreadGet(id);
