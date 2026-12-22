@@ -673,7 +673,8 @@ codex mcp add papernest -- "<path>/papernest-mcp.exe"
        visuals：逐图多模态预读（图片 + 相邻页与引用段落）→ visuals/NNNN.json → visual_analysis.json
        visual_plan：全局选图计划，plan_problems 不通过时修正一次 → visual_plan.json
        五节：按阶段选取完整章节 + 章节候选 + 已生成前文 + 预读与计划 + skill 提示词
-             同编号小节随一级章节分配。写作与选图均排除参考文献，无章节标题时使用全文。
+             同编号小节随一级章节分配。正文无章节标题时，五个阶段均保留完整正文。
+             写作、选图和章节候选共用参考文献范围。编号引文留在该范围内，识别到附录标题后恢复正文。
              → 流式生成 → stages/<key>.md（已存在则跳过，支持继续生成）
        拼装 report.md → validate_report（五节顺序、证据锚点、公式定界符、TODO、插图来源、计划覆盖）
        生成成功后写入校验结果、模型和完成时间，并将新报告标为未读。

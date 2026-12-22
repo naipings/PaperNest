@@ -520,6 +520,10 @@ fn heading_kind(text: &str) -> Option<SectionKind> {
   classify_heading(text).or_else(|| classify_heading(heading_prefix(text)))
 }
 
+fn is_appendix_heading(heading: &str) -> bool {
+  heading.starts_with("appendix") || heading.starts_with("supplementary") || heading.starts_with("supplemental")
+}
+
 fn classify_heading(text: &str) -> Option<SectionKind> {
   let body = strip_section_index(text.trim());
   let count = body.chars().count();
@@ -527,10 +531,10 @@ fn classify_heading(text: &str) -> Option<SectionKind> {
     return None;
   }
   let heading = body.to_lowercase();
-  if heading.starts_with("reference") || heading.starts_with("bibliography") {
+  if heading.trim_end_matches([':', '.']) == "reference" || heading.starts_with("references") || heading.starts_with("bibliography") {
     return Some(SectionKind::References);
   }
-  if heading.starts_with("appendix") || heading.starts_with("supplementary") || heading.starts_with("supplemental") {
+  if is_appendix_heading(&heading) {
     return Some(appendix_kind(&heading));
   }
   if heading.starts_with("abstract") {
@@ -557,10 +561,6 @@ fn classify_heading(text: &str) -> Option<SectionKind> {
   None
 }
 
-fn looks_like_heading(text: &str) -> bool {
-  heading_kind(text).is_some()
-}
-
 fn section_spans(all: &[Candidate<'_>]) -> Vec<(SectionKind, std::ops::Range<usize>)> {
   let mut spans = Vec::new();
   let mut start = 0usize;
@@ -568,6 +568,13 @@ fn section_spans(all: &[Candidate<'_>]) -> Vec<(SectionKind, std::ops::Range<usi
   let mut parent = None;
   for (index, item) in all.iter().enumerate() {
     let Some(next) = heading_kind(item.text) else { continue };
+    // 参考文献条目也会使用 “1. …” 编号，只有附录标题才恢复正文。
+    if kind == SectionKind::References {
+      let lettered = matches!(item.text.as_bytes(), [b'A'..=b'Z', b'.' | b')', b' ', ..]);
+      if !lettered && !is_appendix_heading(&strip_section_index(item.text).to_lowercase()) {
+        continue;
+      }
+    }
     // 3.1 Analysis 等小节按同编号的一级章节分配，标题关键词不单独切换阶段。
     match section_number(item.text) {
       Some((number, true)) if parent == Some(number) => continue,
@@ -599,21 +606,15 @@ fn stage_includes(stage: &str, kind: SectionKind) -> bool {
 /// 按章节整段送入对应写作阶段。没有章节标题时送入全文。参考文献不送入。
 pub(crate) fn stage_evidence_pack(pages: &[SectionPage], stage_key: &str) -> String {
   let all = candidates(pages);
-  if all.is_empty() {
-    return String::new();
-  }
   let spans = section_spans(&all);
-  let unstructured = spans.iter().all(|(kind, _)| *kind == SectionKind::Front);
-  let chosen = if unstructured {
-    all.iter().collect::<Vec<_>>()
-  } else {
-    spans
-      .iter()
-      .filter(|(kind, _)| stage_includes(stage_key, *kind))
-      .flat_map(|(_, range)| range.clone().map(|index| &all[index]))
-      .collect::<Vec<_>>()
-  };
-  chosen.iter().map(|item| item.block()).collect::<Vec<_>>().join("\n\n")
+  let unstructured = spans.iter().all(|(kind, _)| matches!(kind, SectionKind::Front | SectionKind::References));
+  spans
+    .into_iter()
+    .filter(|(kind, _)| (unstructured && *kind == SectionKind::Front) || stage_includes(stage_key, *kind))
+    .flat_map(|(_, range)| &all[range])
+    .map(Candidate::block)
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 /// 选图计划用的正文。有章节时去掉参考文献，其余整段保留。
@@ -629,15 +630,13 @@ pub(crate) fn paper_for_plan(pages: &[SectionPage]) -> String {
 }
 
 pub(crate) fn section_candidates(pages: &[SectionPage]) -> String {
-  let lines: Vec<String> = pages
-    .iter()
-    .flat_map(|page| {
-      page
-        .paragraphs
-        .iter()
-        .filter(|p| looks_like_heading(&p.text))
-        .map(move |p| format!("- {} (Page {}, {})", p.text, page.page, p.id))
-    })
+  let all = candidates(pages);
+  let lines: Vec<String> = section_spans(&all)
+    .into_iter()
+    .filter(|(kind, _)| *kind != SectionKind::References)
+    .flat_map(|(_, range)| &all[range])
+    .filter(|item| heading_kind(item.text).is_some())
+    .map(|item| format!("- {} (Page {}, {})", item.text, item.page, item.id))
     .collect();
   if lines.is_empty() {
     "未识别到章节标题。".into()
@@ -1671,6 +1670,37 @@ mod tests {
     assert!(!paper_for_plan(&paper).contains("[1] Smith"));
     assert!(!stage_evidence_pack(&paper, "experiment").contains("[1] Smith"));
     assert!(paper_for_plan(&pages(&[(1, &["References", "[1] Smith"])])).is_empty());
+  }
+
+  #[test]
+  fn references_alone_do_not_hide_unstructured_body() {
+    let body = "We collect observations over a period of six months. ".repeat(1800);
+    let paper = pages(&[(1, &[body.as_str()]), (36, &["Last observation.", "References", "[1] Smith"])]);
+    for stage in &REPORT_STAGES {
+      let pack = stage_evidence_pack(&paper, stage.key);
+      assert!(pack.contains("We collect observations"), "{}", stage.key);
+      assert!(pack.contains("Last observation."));
+      assert!(!pack.contains("[1] Smith"));
+    }
+  }
+
+  #[test]
+  fn reference_implementation_is_not_a_bibliography() {
+    let paper = pages(&[(1, &["3 Reference Implementation", "We use 12 layers.", "4 Experiments", "Accuracy was 92%.", "References", "[1] Smith"])]);
+    assert!(stage_evidence_pack(&paper, "how").contains("12 layers"));
+    assert!(stage_evidence_pack(&paper, "experiment").contains("Accuracy"));
+  }
+
+  #[test]
+  fn numbered_citations_stay_in_references_until_the_appendix() {
+    let paper = pages(&[(1, &["3 Method", "We use 12 layers.", "References", "1. Lee and Kim, 2024", "2. Model Evaluation, 2025",
+      "Appendix A. Prompt Templates", "Return a list of terms."])]);
+    assert!(stage_evidence_pack(&paper, "how").contains("Return a list of terms."));
+    for text in [paper_for_plan(&paper), stage_evidence_pack(&paper, "how"), section_candidates(&paper)] {
+      assert!(text.contains("Appendix A. Prompt Templates"));
+      assert!(!text.contains("Lee and Kim"));
+      assert!(!text.contains("Model Evaluation"));
+    }
   }
 
   #[test]
