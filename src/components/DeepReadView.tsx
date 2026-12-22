@@ -40,6 +40,14 @@ const isActive = (task: DeepRead) => task.status === "queued" || task.status ===
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const fileName = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 
+function mergeDetail(current: DeepReadDetail | undefined, next: DeepReadDetail) {
+  if (current?.task.id !== next.task.id) return next;
+  // 追问先在本地显示，后端保存每次回答增量时更新任务时间。
+  if (current.task.updatedAt > next.task.updatedAt) return current;
+  if (current.asking && next.messages.length < current.messages.length) return current;
+  return next;
+}
+
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
@@ -143,7 +151,7 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     setDetail(currentDetail => currentDetail?.task.id === selectedId ? currentDetail : undefined);
     setLoadingDetail(true);
     void backend.deepreadGet(selectedId).then(next => {
-      if (current) setDetail(next);
+      if (current) setDetail(previous => mergeDetail(previous, next));
     }).catch(error => { if (current) showError(error); }).finally(() => {
       if (current) setLoadingDetail(false);
     });
@@ -160,7 +168,7 @@ export function DeepReadView({ seed, onOpenPaper, onIdeate }: { seed?: { paperId
     const poll = async () => {
       try {
         const next = await backend.deepreadGet(selectedId);
-        if (active) setDetail(current => current?.task.id === selectedId && current.asking ? next : current);
+        if (active) setDetail(current => current?.task.id === selectedId && current.asking ? mergeDetail(current, next) : current);
       } catch (error) {
         if (active) showError(error);
       } finally {

@@ -166,6 +166,54 @@ describe("精读任务切换", () => {
     expect(screen.queryByText("正在回答…")).not.toBeInTheDocument();
   });
 
+  it("刷新中发出的追问不会被较早的详情覆盖", async () => {
+    list.mockResolvedValue([task("A")]);
+    get.mockResolvedValue(detail("A"));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("报告正文 A");
+    fireEvent.click(screen.getByText("继续追问"));
+    let resolveRefresh!: (value: DeepReadDetail) => void;
+    get.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve; }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "刷新" })); });
+    ask.mockResolvedValueOnce({
+      ...detail("A"),
+      task: { ...task("A"), updatedAt: "2026-10-15T01:01:00Z" },
+      messages: [{ role: "assistant", content: "最新回答", createdAt: "2026-10-15T01:01:00Z" }],
+    });
+    fireEvent.change(screen.getByLabelText("精读追问"), { target: { value: "新问题" } });
+    fireEvent.click(screen.getByText("发送"));
+    await screen.findByText("最新回答");
+    await act(async () => resolveRefresh(detail("A")));
+    expect(screen.getByText("最新回答")).toBeInTheDocument();
+  });
+
+  it("后端尚未保存提问时保留本地问题，下一次轮询能显示部分回答", async () => {
+    list.mockResolvedValue([task("A")]);
+    get.mockResolvedValue(detail("A"));
+    let finish!: (value: DeepReadDetail) => void;
+    ask.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<DeepReadView onOpenPaper={() => undefined} />);
+    await screen.findByText("报告正文 A");
+    fireEvent.click(screen.getByText("继续追问"));
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(screen.getByLabelText("精读追问"), { target: { value: "我的问题" } });
+      fireEvent.click(screen.getByText("发送"));
+      await act(async () => vi.advanceTimersByTimeAsync(800));
+      expect(screen.getByText("我的问题", { selector: "article" })).toBeInTheDocument();
+      const next = { ...detail("A"), messages: [
+        { role: "user" as const, content: "我的问题", createdAt: "2026-10-15T01:01:00Z" },
+        { role: "assistant" as const, content: "部分回答", createdAt: "2026-10-15T01:01:00Z" },
+      ] };
+      get.mockResolvedValueOnce({ ...next, asking: true });
+      await act(async () => vi.advanceTimersByTimeAsync(800));
+      expect(screen.getByText("部分回答")).toBeInTheDocument();
+      await act(async () => finish(next));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("closes the report actions menu with Escape or an outside click", async () => {
     list.mockResolvedValue([task("A")]);
     get.mockResolvedValue(detail("A"));
