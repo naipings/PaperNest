@@ -215,7 +215,9 @@ async fn research_llm_text_stream(
         .unwrap_or("请检查地址、模型和 API Key")
     ));
   }
-  let (content, finish_reason) = read_sse_completion(response).await?;
+  let mut acc = SseAccumulator::default();
+  read_sse_into(response, &mut acc, &mut |_| {}).await?;
+  let SseAccumulator { content, finish_reason, .. } = acc;
   if content.trim().is_empty() {
     return Err("调研 LLM 流式响应为空".into());
   }
@@ -374,22 +376,25 @@ fn absorb_tool_call(acc: &mut SseAccumulator, item: &serde_json::Value) {
 }
 
 async fn read_sse_into(mut response: reqwest::Response, acc: &mut SseAccumulator, on_content: &mut impl FnMut(&str)) -> Result<()> {
-  let mut buffer = String::new();
+  let mut buffer = Vec::new();
   while let Some(chunk) = response.chunk().await.map_err(|e| format_reqwest_error(&e))? {
-    buffer.push_str(&String::from_utf8_lossy(&chunk));
-    while let Some(idx) = buffer.find('\n') {
-      let mut line = buffer[..idx].to_string();
-      buffer = buffer[idx + 1..].to_string();
-      if line.ends_with('\r') {
-        line.pop();
-      }
-      take_sse_data(acc, line.trim(), on_content);
-    }
+    push_sse_bytes(&mut buffer, &chunk, acc, on_content);
   }
-  if !buffer.trim().is_empty() {
-    take_sse_data(acc, buffer.trim(), on_content);
+  if !buffer.is_empty() {
+    take_sse_data(acc, String::from_utf8_lossy(&buffer).trim(), on_content);
   }
   Ok(())
+}
+
+fn push_sse_bytes(buffer: &mut Vec<u8>, chunk: &[u8], acc: &mut SseAccumulator, on_content: &mut impl FnMut(&str)) {
+  // HTTP 分块可落在 UTF-8 字符内部，收齐一行后再解码。
+  for part in chunk.split_inclusive(|&b| b == b'\n') {
+    buffer.extend_from_slice(part);
+    if part.ends_with(b"\n") {
+      take_sse_data(acc, String::from_utf8_lossy(buffer).trim(), on_content);
+      buffer.clear();
+    }
+  }
 }
 
 fn take_sse_data(acc: &mut SseAccumulator, line: &str, on_content: &mut impl FnMut(&str)) -> bool {
@@ -449,62 +454,6 @@ async fn send_with_retries(
       }
     }
   }
-}
-
-async fn read_sse_completion(mut response: reqwest::Response) -> Result<(String, Option<String>)> {
-  let mut buffer = String::new();
-  let mut content = String::new();
-  let mut finish_reason: Option<String> = None;
-  while let Some(chunk) = response.chunk().await.map_err(|e| format_reqwest_error(&e))? {
-    buffer.push_str(&String::from_utf8_lossy(&chunk));
-    while let Some(idx) = buffer.find('\n') {
-      let mut line = buffer[..idx].to_string();
-      buffer = buffer[idx + 1..].to_string();
-      if line.ends_with('\r') {
-        line.pop();
-      }
-      let line = line.trim();
-      if !line.starts_with("data:") {
-        continue;
-      }
-      let payload = line.trim_start_matches("data:").trim();
-      if payload.is_empty() || payload == "[DONE]" {
-        continue;
-      }
-      let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) else {
-        continue;
-      };
-      if let Some(delta) = chunk.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
-        content.push_str(delta);
-      } else if let Some(message) = chunk.pointer("/choices/0/message/content").and_then(|v| v.as_str()) {
-        content = message.to_string();
-      }
-      if let Some(reason) = chunk.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
-        if !reason.is_empty() && reason != "null" {
-          finish_reason = Some(reason.to_string());
-        }
-      }
-    }
-  }
-  if !buffer.trim().is_empty() {
-    let line = buffer.trim();
-    if line.starts_with("data:") {
-      let payload = line.trim_start_matches("data:").trim();
-      if payload != "[DONE]" {
-        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) {
-          if let Some(delta) = chunk.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
-            content.push_str(delta);
-          }
-          if let Some(reason) = chunk.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
-            if !reason.is_empty() && reason != "null" {
-              finish_reason = Some(reason.to_string());
-            }
-          }
-        }
-      }
-    }
-  }
-  Ok((content, finish_reason))
 }
 
 pub fn parse_json_react_calls(content: &str) -> Vec<LlmToolCall> {
@@ -632,6 +581,19 @@ mod tests {
     let mut request = serde_json::json!({"model": "qwen3.8-flash"});
     attach_temperature(&mut request, "qwen3.8-flash", 0.2);
     assert_eq!(request["temperature"], 0.2);
+  }
+
+  #[test]
+  fn sse_preserves_characters_across_byte_boundaries() {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"中文📖\"}}]}\r\n\r\ndata: [DONE]\n";
+    let mut buffer = Default::default();
+    let mut acc = SseAccumulator::default();
+    let mut seen = Vec::new();
+    for chunk in input.as_bytes().chunks(1) {
+      push_sse_bytes(&mut buffer, chunk, &mut acc, &mut |text| seen.push(text.to_owned()));
+    }
+    assert_eq!(seen, ["中文📖"]);
+    assert_eq!(acc.content, "中文📖");
   }
 
   #[test]
